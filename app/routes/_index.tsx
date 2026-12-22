@@ -1,5 +1,5 @@
 import { json, type LoaderFunctionArgs } from "@remix-run/node";
-import { useLoaderData, useNavigate } from "@remix-run/react";
+import { Link, useLoaderData, useNavigate } from "@remix-run/react";
 import { useState } from "react";
 import {
   Page,
@@ -8,11 +8,10 @@ import {
   Text,
   Banner,
   IndexTable,
-  Link,
   Button,
   InlineStack,
 } from "@shopify/polaris";
-import { TitleBar, useAppBridge } from "@shopify/app-bridge-react";
+import { TitleBar } from "@shopify/app-bridge-react";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
 import { ensureReturnsWebhook } from "../lib/returns-webhook.server";
@@ -190,7 +189,7 @@ export default function Dashboard() {
           onClick={() => navigate(`/returns/${id}`)}
         >
           <IndexTable.Cell>
-            <Link url={`/returns/${id}`} onClick={(e: any) => { e.stopPropagation(); navigate(`/returns/${id}`); }}>
+            <Link to={`/returns/${id}`} onClick={(event) => event.stopPropagation()}>
               {orderName || "—"}
             </Link>
           </IndexTable.Cell>
@@ -204,9 +203,11 @@ export default function Dashboard() {
             <Text as="span" variant="bodySm" tone="subdued">{new Date(createdAt).toLocaleDateString()}</Text>
           </IndexTable.Cell>
           <IndexTable.Cell className="dash-col-hide-mobile">
-            <Button size="micro" variant="primary" onClick={(e: any) => { e.stopPropagation(); navigate(`/returns/${id}`); }}>
-              Edit / View
-            </Button>
+            <div onClick={(event) => event.stopPropagation()}>
+              <Button size="micro" variant="primary" onClick={() => navigate(`/returns/${id}`)}>
+                Edit / View
+              </Button>
+            </div>
           </IndexTable.Cell>
         </IndexTable.Row>
       );
@@ -259,7 +260,7 @@ export default function Dashboard() {
         }}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-          <Link url={`/returns/${r.id}`} onClick={(e: any) => { e.stopPropagation(); navigate(`/returns/${r.id}`); }} style={{ fontWeight: 700 }}>
+          <Link to={`/returns/${r.id}`} onClick={(event) => event.stopPropagation()} style={{ fontWeight: 700 }}>
             {r.orderName || "—"}
           </Link>
           <StatusPill status={r.status} auto={isAutoApproved} />
@@ -268,9 +269,11 @@ export default function Dashboard() {
           <Text variant="bodySm" as="span">{r.customerName || "—"}</Text>
           <Text variant="bodySm" as="span" tone="subdued">{new Date(r.createdAt).toLocaleDateString()}</Text>
         </div>
-        <Button size="slim" fullWidth onClick={(e: any) => { e.stopPropagation(); navigate(`/returns/${r.id}`); }}>
-          Edit / View
-        </Button>
+        <div onClick={(event) => event.stopPropagation()}>
+          <Button size="slim" fullWidth onClick={() => navigate(`/returns/${r.id}`)}>
+            Edit / View
+          </Button>
+        </div>
       </div>
     );
   });

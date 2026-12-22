@@ -1,5 +1,6 @@
 import { json, type ActionFunctionArgs } from "@remix-run/node";
 import * as crypto from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import prisma from "../lib/db.server";
 
 // DEV ONLY: Force seed dummy data for screenshots (clears existing data first)
@@ -39,16 +40,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     { orderName: "#1005", customerName: "Anna Kowalski", customerEmail: "anna@example.com", status: "REFUNDED", reason: "Arrived damaged", items: [{ variantId: "gid://shopify/ProductVariant/6", title: "Ceramic Mug Set", quantity: 1, price: "34.99", sku: "MG-005" }], decidedBy: "agent", decidedAt: new Date("2026-08-10"), refundAmount: 34.99, refundId: "txn_001", createdAt: new Date("2026-08-08") },
     { orderName: "#1006", customerName: "Marcus Johnson", customerEmail: "marcus@example.com", status: "DENIED", reason: "Return window exceeded", items: [{ variantId: "gid://shopify/ProductVariant/7", title: "Wool Winter Coat", quantity: 1, price: "450.00", sku: "CT-006" }], decidedBy: "agent", decidedAt: new Date("2026-08-11"), notes: "Return window exceeded (45 days, policy max 30)", createdAt: new Date("2026-08-05") },
     { orderName: "#1007", customerName: "Yuki Tanaka", customerEmail: "yuki@example.com", status: "EXCHANGE", reason: "Want different color", items: [{ variantId: "gid://shopify/ProductVariant/8", title: "Merino Wool Sweater", quantity: 1, price: "129.00", sku: "SW-007" }], decidedBy: "agent", decidedAt: new Date("2026-08-12"), createdAt: new Date("2026-08-10") },
-  ];
+  ] satisfies Omit<Prisma.ReturnRequestCreateInput, "shop" | "orderId">[];
 
   for (const r of dummyReturns) {
     const created = await prisma.returnRequest.create({
-      data: { ...r, shop: targetShop, orderId: r.orderName, items: r.items, refundAmount: (r as any).refundAmount, refundId: (r as any).refundId, decidedBy: (r as any).decidedBy, decidedAt: (r as any).decidedAt as Date | null, notes: (r as any).notes as string | null },
+      data: { ...r, shop: targetShop, orderId: r.orderName },
     });
 
     if (r.status !== "PENDING") {
       await prisma.decisionLog.create({
-        data: { returnId: created.id, actor: "agent", action: r.status === "DENIED" ? "deny" : r.status === "EXCHANGE" ? "exchange" : "approve", details: { status: r.status, reason: r.reason, refundAmount: (r as any).refundAmount } },
+        data: { returnId: created.id, actor: "agent", action: r.status === "DENIED" ? "deny" : r.status === "EXCHANGE" ? "exchange" : "approve", details: { status: r.status, reason: r.reason, refundAmount: r.refundAmount } },
       });
     }
 

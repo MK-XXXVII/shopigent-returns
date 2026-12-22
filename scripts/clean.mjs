@@ -3,7 +3,6 @@ import { execSync } from "child_process";
 import { readFileSync } from "fs";
 
 const TOKEN = readFileSync("/root/.secrets/railway_returns.txt", "utf8").trim();
-const PROJECT_ID = "dbc456b7-fc58-4676-8d98-31001a9eb310";
 const SERVICE_ID = "3ab9938a-280c-4df5-bca0-3394ef731f1d"; // Postgres
 
 // Use Railway GraphQL API to get the variable value

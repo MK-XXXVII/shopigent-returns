@@ -16,12 +16,12 @@ async function main() {
     body: JSON.stringify({ query }),
   });
   const data = await res.json();
-  const subs = data?.data?.webhookSubscriptions?.edges?.map((e: any) => e.node) || [];
+  const subs = data?.data?.webhookSubscriptions?.edges?.map((e) => e.node) || [];
   console.log("\n=== Registered webhooks ===");
   for (const s of subs) {
     console.log(`• ${s.topic} → ${s.endpoint?.callbackUrl}`);
   }
-  const hasReturns = subs.some((s: any) => s.topic === "RETURNS_UPDATE");
+  const hasReturns = subs.some((s) => s.topic === "RETURNS_UPDATE");
   console.log(`\nRETURNS_UPDATE registered: ${hasReturns ? "✅ YES" : "❌ NO"}`);
   await prisma.$disconnect();
 }

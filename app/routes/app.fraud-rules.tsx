@@ -89,7 +89,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (_action === "reset_defaults") {
     const shopRec = await prisma.shop.findUnique({ where: { shop: session.shop } });
     const currentConfig: any = shopRec?.config || {};
-    const { fraudRules: _, ...rest } = currentConfig;
+    const rest = { ...currentConfig };
+    delete rest.fraudRules;
 
     await prisma.shop.update({
       where: { shop: session.shop },
@@ -161,28 +162,6 @@ export default function FraudRulesPage() {
     setDomains(next);
     setDomainInput("");
   }, [domainInput, domains]);
-
-  // Flush any pending typed input into the comma-separated state before submit
-  const flushPending = useCallback(() => {
-    let dirty = false;
-    if (domainInput.trim()) {
-      const val = domainInput.trim().toLowerCase();
-      const existing = domains ? domains.split(",").map((s) => s.trim().toLowerCase()) : [];
-      if (!existing.includes(val)) {
-        setDomains([...existing, val].join(", "));
-        dirty = true;
-      }
-    }
-    if (countryInput.trim()) {
-      const val = countryInput.trim().toUpperCase();
-      const existing = countries ? countries.split(",").map((s) => s.trim().toUpperCase()) : [];
-      if (!existing.includes(val)) {
-        setCountries([...existing, val].join(", "));
-        dirty = true;
-      }
-    }
-    return dirty;
-  }, [domainInput, domains, countryInput, countries]);
 
   const removeDomainTag = useCallback((tag: string) => {
     const existing = domains ? domains.split(",").map((s) => s.trim()).filter(Boolean) : [];

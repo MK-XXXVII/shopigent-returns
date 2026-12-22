@@ -3,7 +3,7 @@ import { executeRefund, createStoreCredit, shopifyAdminQuery } from "./shopify-a
 import { sendEmail, returnApprovedEmail, returnDeniedEmail, refundProcessedEmail, storeCreditProcessedEmail } from "./email.server";
 import { createReturnLabel } from "./label-provider.server";
 import { issueConfirmationToken, verifyConfirmationToken } from "./confirmation.server";
-import { getPlanTier, isToolAllowed, checkPlanLimit } from "./plans.server";
+import { getPlanTier, isToolAllowed } from "./plans.server";
 import { RETURNS_TOOLS } from "./mcp-types";
 import { loadFraudRules, evaluateFraudRules, type FraudRulesConfig } from "./fraud-rules.server";
 
@@ -40,6 +40,11 @@ export async function handleMcpRequest(body: any, shop?: string) {
     case "tools/call": {
       const toolName = params?.name;
       const args = params?.arguments || {};
+
+      // Do not enable free draft orders until ownership and confirmation are enforced.
+      if (toolName === "exchange_return") {
+        return jsonRpcError(id, -32601, "Exchange unavailable. Use the merchant app.");
+      }
 
       // Plan-based access control
       if (shop) {
@@ -541,84 +546,6 @@ export async function handleMcpRequest(body: any, shop?: string) {
               totalItems: (r.items as any[]).length,
               createdAt: r.createdAt,
             })),
-          });
-        }
-
-        case "exchange_return": {
-          const returnReq = await prisma.returnRequest.findUnique({
-            where: { id: args.returnId },
-          });
-          if (!returnReq) return jsonRpcError(id, -32602, "Return not found");
-          if (returnReq.status !== "PENDING" && returnReq.status !== "EXCHANGE") {
-            return jsonRpcError(id, -32602, `Cannot exchange return in status ${returnReq.status}. Only PENDING or EXCHANGE status allowed.`);
-          }
-
-          // Get the store's offline access token
-          const session = await prisma.session.findFirst({
-            where: { shop: returnReq.shop, isOnline: false },
-          });
-          if (!session?.accessToken) {
-            return jsonRpcError(id, -32000, "No Shopify access token available for this store");
-          }
-
-          const replacementVariantId = args.replacementVariantId;
-          const replacementQuantity = args.replacementQuantity || 1;
-          const notes = args.notes || null;
-
-          // Create draft order for the replacement item (100% discount = free exchange)
-          const draftResult = await createDraftOrder(
-            returnReq.shop,
-            session.accessToken,
-            [{ variantId: replacementVariantId, quantity: replacementQuantity }],
-            returnReq.customerEmail || undefined,
-            `Exchange for return ${returnReq.id}${notes ? ` - ${notes}` : ""}`
-          );
-
-          if (draftResult.error || !draftResult.draftOrderId) {
-            return jsonRpcError(id, -32000, `Failed to create exchange order: ${draftResult.error}`);
-          }
-
-          // Mark the return as EXCHANGE and store the replacement order info
-          const updated = await prisma.returnRequest.update({
-            where: { id: args.returnId },
-            data: {
-              status: "EXCHANGE",
-              decidedBy: "agent",
-              decidedAt: new Date(),
-              notes: notes,
-              labels: [
-                {
-                  type: "exchange_order",
-                  status: "created",
-                  draftOrderId: draftResult.draftOrderId,
-                  replacementVariantId,
-                  replacementQuantity,
-                  createdAt: new Date().toISOString(),
-                },
-              ],
-            },
-          });
-
-          await prisma.decisionLog.create({
-            data: {
-              returnId: args.returnId,
-              actor: "agent",
-              action: "exchange",
-              details: {
-                draftOrderId: draftResult.draftOrderId,
-                replacementVariantId,
-                replacementQuantity,
-                notes,
-              },
-            },
-          });
-
-          return jsonRpcToolResult(id, {
-            success: true,
-            status: "EXCHANGE",
-            returnId: updated.id,
-            draftOrderId: draftResult.draftOrderId,
-            message: "Exchange order created. The replacement item draft order has been created at no charge.",
           });
         }
 

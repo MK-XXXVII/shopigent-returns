@@ -7,8 +7,6 @@ import {
   BlockStack,
   Text,
   InlineStack,
-  Badge,
-  List,
 } from "@shopify/polaris";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
@@ -275,17 +273,17 @@ export default function AnalyticsPage() {
                           boxShadow: "0 2px 6px rgba(124,58,237,.3)",
                         }}>
                           {data.total > 0 && (
-                            <Text variant="bodyXs" as="span" style={{
+                            <span style={{
                               position: "absolute", top: -16, left: "50%", transform: "translateX(-50%)",
                               fontSize: 10,
                             }}>
                               {data.total}
-                            </Text>
+                            </span>
                           )}
                         </div>
-                        <Text variant="bodyXs" as="span" tone="subdued" style={{ fontSize: 9, marginTop: 4 }}>
+                        <span style={{ fontSize: 9, marginTop: 4, color: "var(--p-color-text-secondary)" }}>
                           {day.slice(5)}
-                        </Text>
+                        </span>
                       </div>
                     ))}
                   </div>

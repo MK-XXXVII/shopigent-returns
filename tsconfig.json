@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
     "lib": ["DOM", "DOM.Iterable", "ES2022"],
-    "types": ["@types/node"],
+    "types": ["@types/node", "vite/client"],
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "Bundler",
@@ -20,6 +20,6 @@
     "noEmit": true,
     "isolatedModules": true
   },
-  "include": ["app/**/*", "prisma/**/*"],
+  "include": ["app/**/*", "prisma/**/*", "vite.config.ts"],
   "exclude": ["node_modules", "build"]
 }

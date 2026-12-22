@@ -97,7 +97,9 @@ async function createSendCloudLabel(req: LabelRequest, apiKey: string, apiSecret
           shipmentId = methodsData.shipping_methods[0].id;
         }
       }
-    } catch {}
+    } catch {
+      // Keep the default shipment method if lookup is unavailable.
+    }
 
     const response = await fetch("https://panel.sendcloud.sc/api/v2/parcels", {
       method: "POST",
@@ -238,7 +240,9 @@ async function createShippoLabel(req: LabelRequest, apiKey: string): Promise<Lab
           const fullTx = await fetchRes.json();
           labelUrl = fullTx.label_url || "";
         }
-      } catch {}
+      } catch {
+        // Keep the original label response when the optional lookup fails.
+      }
     }
 
     return {

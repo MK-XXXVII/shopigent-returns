@@ -1,11 +1,11 @@
-import { json, type ActionFunctionArgs, type LoaderFunctionArgs } from "@remix-run/node";
+import { json, type ActionFunctionArgs } from "@remix-run/node";
 import * as crypto from "node:crypto";
 import prisma from "../lib/db.server";
 
 // DEV ONLY: Upgrade a shop to Pro plan
 // POST /api/upgrade-pro?shop=shopigent-kosmos.myshopify.com
 // with Authorization: Bearer <returns_mcp_key>
-export const loader = async ({ request }: LoaderFunctionArgs) => {
+export const loader = async () => {
   return json({ message: "Send POST to upgrade" });
 };
 
