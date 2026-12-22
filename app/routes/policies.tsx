@@ -11,11 +11,10 @@ import {
   Checkbox,
   InlineStack,
   Modal,
-  Tag,
+  Badge,
   Card,
-  List,
 } from "@shopify/polaris";
-import { useState, useEffect } from "react";
+import { useState, useEffect, type ComponentProps } from "react";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
 
@@ -27,13 +26,11 @@ function FormField({
   value,
   onChange,
   ...rest
-}: {
+}: Pick<ComponentProps<typeof PolTextField>, "type" | "multiline" | "prefix" | "suffix" | "step" | "requiredIndicator"> & {
   label: string;
   name: string;
-  type?: string;
   value: string;
   onChange: (v: string) => void;
-  [key: string]: any;
 }) {
   return (
     <>
@@ -99,17 +96,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   return json({ ok: true });
 };
 
-interface PolicyData {
-  id: string;
-  name: string;
-  description: string;
-  priority: number;
-  isActive: boolean;
-  conditions: any[];
-}
+type PolicyData = ReturnType<typeof useLoaderData<typeof loader>>["policies"][number];
 
-function getCond(conditions: any[], field: string) {
-  return conditions.find((c: any) => c.field === field);
+// Prisma JSON may include values other than the editable condition list.
+function getCond(conditions: PolicyData["conditions"], field: string) {
+  if (!Array.isArray(conditions)) return;
+  for (const condition of conditions) {
+    if (!condition || typeof condition !== "object" || Array.isArray(condition)) continue;
+    if (condition.field !== field) continue;
+    const { value } = condition;
+    if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+      return { value };
+    }
+  }
 }
 
 const emptyForm = () => ({
@@ -226,7 +225,7 @@ export default function PoliciesPage() {
                             width: 6, alignSelf: "stretch", borderRadius: 4,
                             background: pColor.bg, minHeight: 36,
                           }} />
-                          <BlockStack gap="50">
+                          <BlockStack gap="100">
                             <Text variant="headingLg" as="h3" fontWeight="bold">
                               {p.name}
                             </Text>
@@ -266,15 +265,15 @@ export default function PoliciesPage() {
 
                       {/* Condition tags — color-coded for scannability */}
                       <InlineStack gap="200" wrap={true}>
-                        <Tag tone="attention">Priority {p.priority}</Tag>
-                        <Tag tone="info">⏱ ≤ {maxDays} days</Tag>
-                        <Tag tone={maxAmount >= 200 ? "warning" : "success"}>≤ ${maxAmount}</Tag>
+                        <Badge tone="attention">{`Priority ${p.priority}`}</Badge>
+                        <Badge tone="info">{`⏱ ≤ ${maxDays} days`}</Badge>
+                        <Badge tone={Number(maxAmount) >= 200 ? "warning" : "success"}>{`≤ $${maxAmount}`}</Badge>
                         {autoApprove ? (
-                          <Tag tone="success">⚡ Auto-approve</Tag>
+                          <Badge tone="success">⚡ Auto-approve</Badge>
                         ) : (
-                          <Tag tone="critical">🔒 Manual review</Tag>
+                          <Badge tone="critical">🔒 Manual review</Badge>
                         )}
-                        {Number(fee) > 0 && <Tag tone="warning">{fee}% restocking fee</Tag>}
+                        {Number(fee) > 0 && <Badge tone="warning">{`${fee}% restocking fee`}</Badge>}
                       </InlineStack>
                     </BlockStack>
                   </div>
@@ -295,11 +294,11 @@ export default function PoliciesPage() {
             <input type="hidden" name="requiresReturnLabel" value={String(f.requiresReturnLabel)} />
 
             <BlockStack gap="400">
-              <FormField label="Policy Name" name="name" value={f.name} onChange={u("name")} required />
+              <FormField label="Policy Name" name="name" value={f.name} onChange={u("name")} requiredIndicator />
               <FormField label="Description" name="description" value={f.description} onChange={u("description")} multiline={2} />
               <FormField label="Priority (lower = checked first)" name="priority" type="number" value={f.priority} onChange={u("priority")} />
               <FormField label="Max Days for Return" name="maxDays" type="number" value={f.maxDays} onChange={u("maxDays")} />
-              <FormField label="Max Amount for Auto-approve ($)" name="maxAmount" type="number" prefix="$" step="0.01" value={f.maxAmount} onChange={u("maxAmount")} />
+              <FormField label="Max Amount for Auto-approve ($)" name="maxAmount" type="number" prefix="$" step={0.01} value={f.maxAmount} onChange={u("maxAmount")} />
 
               <Checkbox
                 label="Auto-approve returns matching this policy"
@@ -307,7 +306,7 @@ export default function PoliciesPage() {
                 onChange={u("autoApprove")}
               />
 
-              <FormField label="Restocking Fee (%)" name="restockingFee" type="number" suffix="%" step="0.5" value={f.restockingFee} onChange={u("restockingFee")} />
+              <FormField label="Restocking Fee (%)" name="restockingFee" type="number" suffix="%" step={0.5} value={f.restockingFee} onChange={u("restockingFee")} />
 
               <Checkbox
                 label="Require return label"

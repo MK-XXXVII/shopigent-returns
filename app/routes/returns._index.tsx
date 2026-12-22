@@ -1,33 +1,21 @@
 import { json, type LoaderFunctionArgs } from "@remix-run/node";
-import { useLoaderData, useNavigate, useNavigation } from "@remix-run/react";
+import { Link, useLoaderData, useNavigate, useNavigation } from "@remix-run/react";
 import {
   Page,
   Layout,
   Card,
   BlockStack,
   Text,
-  Banner,
   SkeletonBodyText,
   TextField,
   IndexTable,
-  Link,
   Button,
   InlineStack,
   EmptyState,
 } from "@shopify/polaris";
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState } from "react";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
-
-const STATUS_COLORS: Record<string, "success" | "warning" | "critical" | "info" | "new"> = {
-  PENDING: "warning",
-  APPROVED: "info",
-  DENIED: "critical",
-  EXCHANGE: "info",
-  SHIPPED: "new",
-  REFUNDED: "success",
-  CLOSED: "info",
-};
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await shopify.authenticate.admin(request);
@@ -54,13 +42,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   return json({ returns, counts: countMap, currentStatus: status || "all" });
 };
-
-function statusBadge(status: string) {
-  return {
-    children: status.charAt(0) + status.slice(1).toLowerCase(),
-    tone: STATUS_COLORS[status] || "info",
-  };
-}
 
 // ─────────────────────────────────────────────────────────────
 // PremiumFilterCard — premium KPI-style filter card with icon.
@@ -173,7 +154,7 @@ export default function ReturnsPage() {
           onClick={() => navigate(`/returns/${id}`)}
         >
           <IndexTable.Cell>
-            <Link url={`/returns/${id}`} onClick={(e: any) => { e.stopPropagation(); navigate(`/returns/${id}`); }}>
+            <Link to={`/returns/${id}`} onClick={(event) => event.stopPropagation()}>
               {orderName || "—"}
             </Link>
           </IndexTable.Cell>
@@ -186,9 +167,11 @@ export default function ReturnsPage() {
           </IndexTable.Cell>
           <IndexTable.Cell className="ret-col-hide-mobile">
             <InlineStack gap="100">
-              <Button size="micro" onClick={(e: any) => { e.stopPropagation(); navigate(`/returns/${id}`); }}>
-                Edit / View
-              </Button>
+              <div onClick={(event) => event.stopPropagation()}>
+                <Button size="micro" onClick={() => navigate(`/returns/${id}`)}>
+                  Edit / View
+                </Button>
+              </div>
             </InlineStack>
           </IndexTable.Cell>
         </IndexTable.Row>
@@ -222,7 +205,7 @@ export default function ReturnsPage() {
       >
         {/* Row 1: order + status */}
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-          <Link url={`/returns/${r.id}`} onClick={(e: any) => { e.stopPropagation(); navigate(`/returns/${r.id}`); }} style={{ fontWeight: 700 }}>
+          <Link to={`/returns/${r.id}`} onClick={(event) => event.stopPropagation()} style={{ fontWeight: 700 }}>
             {r.orderName || "—"}
           </Link>
           <StatusPill status={r.status} auto={isAutoApproved} />
@@ -233,9 +216,11 @@ export default function ReturnsPage() {
           <Text variant="bodySm" as="span" tone="subdued">{new Date(r.createdAt).toLocaleDateString()}</Text>
         </div>
         {/* Action button */}
-        <Button size="slim" fullWidth onClick={(e: any) => { e.stopPropagation(); navigate(`/returns/${r.id}`); }}>
-          Edit / View
-        </Button>
+        <div onClick={(event) => event.stopPropagation()}>
+          <Button size="slim" fullWidth onClick={() => navigate(`/returns/${r.id}`)}>
+            Edit / View
+          </Button>
+        </div>
       </div>
     );
   });

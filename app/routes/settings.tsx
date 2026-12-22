@@ -1,9 +1,8 @@
 import { json, type LoaderFunctionArgs, type ActionFunctionArgs } from "@remix-run/node";
 import { useLoaderData, useFetcher } from "@remix-run/react";
 import {
-  Page, Layout, Card, BlockStack, Text, Banner, Button, Select, TextField, InlineStack,
+  Page, Layout, Card, BlockStack, Text, Banner, Button, Select, TextField,
 } from "@shopify/polaris";
-import { TitleBar } from "@shopify/app-bridge-react";
 import * as crypto from "node:crypto";
 import { useState } from "react";
 import shopify from "../shopify.server";
@@ -121,9 +120,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         html: `<p>Test label generated successfully!</p><p><a href="${result.labelUrl}" target="_blank">Download Label</a></p>${result.trackingNumber ? `<p>Tracking: ${result.trackingNumber}</p>` : ""}<p>Cost: ${result.cost ? "$" + result.cost : "N/A"}</p>`,
         fromName: "Shopigent Returns Test",
       });
-      return json({ testResult: "ok", labelUrl: result.labelUrl, tracking: result.trackingNumber });
+      return json({ testResult: "ok" as const, labelUrl: result.labelUrl, tracking: result.trackingNumber });
     }
-    return json({ testResult: "error", error: result.error || "Label generation failed" });
+    return json({ testResult: "error" as const, error: result.error || "Label generation failed" });
   }
 
   return json({ ok: true });
@@ -131,11 +130,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
 export default function SettingsPage() {
   const { shopDomain, hasMcpKey, labelConfig, shopAddress } = useLoaderData<typeof loader>();
-  const fetcher = useFetcher();
+  const fetcher = useFetcher<typeof action>();
   const [copiedMcp, setCopiedMcp] = useState(false);
   const [copiedPortal, setCopiedPortal] = useState(false);
-  const newKey = fetcher.data?.newKey;
-  const saved = fetcher.data?.saved;
+  const data = fetcher.data;
+  const newKey = data && "newKey" in data ? data.newKey : undefined;
+  const saved = data && "saved" in data && data.saved;
+  const test = data && "testResult" in data ? data : undefined;
 
   const [provider, setProvider] = useState(labelConfig.provider || "sendcloud");
   const [scKey, setScKey] = useState(labelConfig.sendcloudKey);
@@ -291,14 +292,14 @@ export default function SettingsPage() {
                   📬 Generate & Send
                 </Button>
               </fetcher.Form>
-              {fetcher.data?.testResult === "ok" && (
+              {test?.testResult === "ok" && (
                 <Banner tone="success">
-                  <p>✓ Label generated! <a href={fetcher.data.labelUrl} target="_blank" rel="noopener noreferrer">Download PDF</a></p>
-                  {fetcher.data.tracking && <p>Tracking: {fetcher.data.tracking}</p>}
+                  <p>✓ Label generated! <a href={test.labelUrl} target="_blank" rel="noopener noreferrer">Download PDF</a></p>
+                  {test.tracking && <p>Tracking: {test.tracking}</p>}
                 </Banner>
               )}
-              {fetcher.data?.testResult === "error" && (
-                <Banner tone="critical"><p>✗ {fetcher.data.error}</p></Banner>
+              {test?.testResult === "error" && (
+                <Banner tone="critical"><p>✗ {test.error}</p></Banner>
               )}
             </BlockStack>
           </Card>

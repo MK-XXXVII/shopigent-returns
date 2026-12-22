@@ -1,13 +1,13 @@
 // Webhook handler for Shopify webhooks
 // Topics: APP_UNINSTALLED, ORDERS_FULFILLED, CUSTOMERS_DATA_REQUEST, PRIVACY_REDACT
 
-import { json, type ActionFunctionArgs } from "@remix-run/node";
+import type { ActionFunctionArgs } from "@remix-run/node";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
 
 export const action = async ({ request }: ActionFunctionArgs) => {
   try {
-    const { topic, shop, session, admin } = await shopify.authenticate.webhook(request);
+    const { topic, shop } = await shopify.authenticate.webhook(request);
     const payload = await request.json();
 
     console.log(`[webhook] Received ${topic} for ${shop}`);

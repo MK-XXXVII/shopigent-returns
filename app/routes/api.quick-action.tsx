@@ -11,25 +11,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const authHeader = request.headers.get("authorization");
   const body = await request.json().catch(() => ({}));
 
-  // Support both Bearer token (MCP) and session-based auth
-  let shop: string | null = null;
-
-  if (authHeader?.startsWith("Bearer ")) {
-    const key = authHeader.slice(7);
-    const hash = crypto.createHash("sha256").update(key).digest("hex");
-    const shopRec = await prisma.shop.findFirst({ where: { mcpApiKeyHash: hash } });
-    if (!shopRec) return json({ error: "Unauthorized" }, { status: 401 });
-    shop = shopRec.shop;
-  } else {
-    // Session-based auth (from embedded app)
-    try {
-      const { session } = await requireShopifyAuth(request);
-      shop = session.shop;
-    } catch {
-      return json({ error: "Unauthorized" }, { status: 401 });
-    }
+  // Preserve the existing 401 for unsupported credentials. No session fallback.
+  if (!authHeader?.startsWith("Bearer ")) {
+    return json({ error: "Unauthorized" }, { status: 401 });
   }
-
+  const key = authHeader.slice(7);
+  const hash = crypto.createHash("sha256").update(key).digest("hex");
+  const shopRec = await prisma.shop.findFirst({ where: { mcpApiKeyHash: hash } });
+  if (!shopRec) return json({ error: "Unauthorized" }, { status: 401 });
+  const shop = shopRec.shop;
   const { action, returnId, confirmationToken } = body;
 
   if (!action || !returnId) {
@@ -78,7 +68,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         const items = returnReq.items as any[];
         const total = items.reduce((s: number, i: any) => s + (parseFloat(i.price || "0") * (i.quantity || 0)), 0);
         await executeRefund(shop, session.accessToken, returnReq.orderId, total, true);
-      } catch {}
+      } catch {
+        console.error("[quick-action] Shopify refund failed after approval");
+      }
     }
 
     // Log

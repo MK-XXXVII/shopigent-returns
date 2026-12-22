@@ -7,10 +7,8 @@ import {
   Card,
   BlockStack,
   InlineStack,
-  InlineGrid,
   Badge,
   Button,
-  Box,
   Banner,
 } from "@shopify/polaris";
 import { TitleBar, useAppBridge } from "@shopify/app-bridge-react";
@@ -71,11 +69,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 };
 
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { admin, billing, session } = await authenticate.admin(request);
+  const { session } = await authenticate.admin(request);
   const formData = await request.formData();
   const planKey = String(formData.get("planKey"));
   const plan = PLANS.find((p) => p.key === planKey);
-  if (!plan) return json({ ok: false, error: "Unknown plan" });
+  if (!plan) return json({ ok: false as const, error: "Unknown plan" });
 
   const appHandle = process.env.SHOPIFY_APP_HANDLE || "shopigent-returns";
   const shopName = session.shop.replace(/\.myshopify\.com$/, "");
@@ -89,7 +87,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     create: { shop: session.shop, id: session.shop, planName: planKey, planStatus: "trialing" },
   }).catch(() => {});
 
-  return json({ ok: true, redirectUrl: pricingUrl });
+  return json({ ok: true as const, redirectUrl: pricingUrl });
 };
 
 export default function BillingPage() {
@@ -107,7 +105,6 @@ export default function BillingPage() {
   useEffect(() => {
     if (fetcher.data?.ok === true && fetcher.data.redirectUrl) {
       try {
-        const R = (shopify as any)?.Redirect?.Action ?? { REMOTE: "REMOTE", APP: "APP" };
         (shopify as any)?.redirect?.({ path: fetcher.data.redirectUrl });
       } catch {
         // Fallback: plain navigation as a last resort

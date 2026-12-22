@@ -115,18 +115,4 @@ export const RETURNS_TOOLS: McpTool[] = [
       },
     },
   },
-  {
-    name: "exchange_return",
-    description: "Create an exchange order for a pending/exchange return. Marks the return as EXCHANGE and creates a draft order with a replacement item at no charge. Requires Pro plan.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        returnId: { type: "string", description: "The return request UUID" },
-        replacementVariantId: { type: "string", description: "Shopify variant GID of the replacement item (e.g. gid://shopify/ProductVariant/123)" },
-        replacementQuantity: { type: "number", description: "Quantity of the replacement item (default 1)" },
-        notes: { type: "string", description: "Internal notes about the exchange" },
-      },
-      required: ["returnId", "replacementVariantId"],
-    },
-  },
 ];

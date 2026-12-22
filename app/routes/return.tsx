@@ -1,11 +1,11 @@
 import { json, type ActionFunctionArgs, type LoaderFunctionArgs } from "@remix-run/node";
 import { useLoaderData, useFetcher } from "@remix-run/react";
-import { Card, BlockStack, Text, TextField, Button, Banner, Checkbox, InlineStack, Select } from "@shopify/polaris";
+import { Card, BlockStack, Text, TextField, Button, Banner, InlineStack, Select } from "@shopify/polaris";
 import { useState } from "react";
 import prisma from "../lib/db.server";
-import { sendEmail, storeCreditProcessedEmail } from "../lib/email.server";
+import { sendEmail } from "../lib/email.server";
 import { shouldBypassOtp, generateDevOtp } from "../lib/otp-dev.server";
-import { shopifyAdminQuery, getOrdersByEmail } from "../lib/shopify-admin.server";
+import { getOrdersByEmail } from "../lib/shopify-admin.server";
 import { createShopifyReturn, approveShopifyReturn } from "../lib/shopify-return.server";
 import { generateAndEmailReturnLabel } from "../lib/return-label-notify.server";
 import { loadFraudRules, evaluateFraudRules } from "../lib/fraud-rules.server";
@@ -293,7 +293,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       });
 
       // Auto-approve if policy matches
-      let autoApproved = false;
       const policies = await prisma.policy.findMany({
         where: { shop, isActive: true },
         orderBy: { priority: "asc" },
@@ -431,14 +430,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
 export default function ReturnPortal() {
   const { shop, storeName } = useLoaderData<typeof loader>();
-  const fetcher = useFetcher();
+  const fetcher = useFetcher<typeof action>();
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
-  const [selectedOrder, setSelectedOrder] = useState<string | null>(null);
-  const [selectedItems, setSelectedItems] = useState<string[]>([]);
   const [reason, setReason] = useState("");
-  const [orderNumber, setOrderNumber] = useState("");
-  const [manualItems, setManualItems] = useState<{ name: string; qty: string; price: string }[]>([]);
   // Live quantity state per item: key = `${orderId}:${itemId}`, value = qty
   const [quantities, setQuantities] = useState<Record<string, number>>({});
 
@@ -446,18 +441,12 @@ export default function ReturnPortal() {
   const isSubmitting = fetcher.state === "submitting";
 
   // Determine current step
-  const otpSent = data?.otpSent === true;
-  const verified = data?.verified === true;
-  const success = data?.success === true;
-  const error = data?.error;
-  const orders = data?.orders || [];
-  const customer = data?.customer;
-
-  const toggleItem = (itemId: string) => {
-    setSelectedItems(prev =>
-      prev.includes(itemId) ? prev.filter(id => id !== itemId) : [...prev, itemId]
-    );
-  };
+  const otpSent = data && "otpSent" in data && data.otpSent === true;
+  const verified = data && "verified" in data && data.verified === true;
+  const success = data && "success" in data && data.success === true;
+  const error = data && "error" in data ? data.error : undefined;
+  const orders = verified ? data.orders : [];
+  const customer = verified ? data.customer : undefined;
 
   // Step indicator state
   const step = success ? 4 : verified ? 3 : otpSent ? 2 : 1;
@@ -563,7 +552,7 @@ export default function ReturnPortal() {
             <Banner tone="critical">{error}</Banner>
           )}
 
-          {data?.devMessage && (
+          {data && "devMessage" in data && typeof data.devMessage === "string" && data.devMessage && (
             <Banner tone="info">{data.devMessage}</Banner>
           )}
 
@@ -581,7 +570,7 @@ export default function ReturnPortal() {
                   onChange={setEmail}
                   placeholder="your@email.com"
                   autoComplete="email"
-                  required
+                  requiredIndicator
                 />
                 <Button submit variant="primary" loading={isSubmitting && fetcher.formData?.get("_action") === "request_otp"} disabled={!email}>
                   Send Verification Code
@@ -606,7 +595,7 @@ export default function ReturnPortal() {
                   placeholder="000000"
                   maxLength={6}
                   autoComplete="one-time-code"
-                  required
+                  requiredIndicator
                 />
                 <Button submit variant="primary" loading={isSubmitting && fetcher.formData?.get("_action") === "verify_otp"} disabled={code.length !== 6}>
                   Verify & Look Up Orders

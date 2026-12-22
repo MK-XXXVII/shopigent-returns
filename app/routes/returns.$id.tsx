@@ -1,5 +1,5 @@
 import { json, type LoaderFunctionArgs, type ActionFunctionArgs } from "@remix-run/node";
-import { useLoaderData, useFetcher, useNavigate, useNavigation, useRevalidator } from "@remix-run/react";
+import { useLoaderData, useFetcher, useNavigate, useRevalidator } from "@remix-run/react";
 import {
   Page,
   Layout,
@@ -9,7 +9,6 @@ import {
   Badge,
   InlineStack,
   Button,
-  List,
   Tag,
   Banner,
   Box,
@@ -62,6 +61,8 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
     console.error(`[sync] Load sync failed: ${err.message}`);
   }
 
+  // The return may have disappeared while Shopify was syncing.
+  if (!returnReq) throw new Response("Not found", { status: 404 });
   return json({ return: returnReq });
 };
 
@@ -325,7 +326,9 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
       try {
         await declineShopifyReturn(shop, sess.accessToken, returnReq.shopifyReturnId);
         await closeShopifyReturn(shop, sess.accessToken, returnReq.shopifyReturnId);
-      } catch {}
+      } catch {
+        console.error("[returns] Shopify cancellation failed");
+      }
     }
     await prisma.returnRequest.update({
       where: { id: returnId },
@@ -354,7 +357,9 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
         const r = await shopifyAdminQuery(shop, sess.accessToken, "query { order(id: 'gid://shopify/Order/" + returnReq.orderId + "') { returns(first: 1) { nodes { id status } } } }");
         const found = r?.data?.order?.returns?.nodes?.[0];
         if (found) shopifyReturnId = found.id;
-      } catch {}
+      } catch {
+        // Missing return IDs are handled below.
+      }
     }
     if (!shopifyReturnId) {
       return json({ error: "No Shopify return found for this order" }, { status: 400 });
@@ -383,15 +388,14 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
 
 export default function ReturnDetailPage() {
   const { return: r } = useLoaderData<typeof loader>();
-  const fetcher = useFetcher();
+  const fetcher = useFetcher<typeof action>();
   const items = r.items as any[];
   const logs = r.decisionLogs;
-  const isPending = r.status === "PENDING";
 
   const actionData = fetcher.data;
-  const hasToken = actionData?.token;
-  const isSuccess = actionData?.success;
-  const isError = actionData?.error;
+  const token = actionData && "token" in actionData ? actionData.token : undefined;
+  const isSuccess = actionData && "success" in actionData && actionData.success;
+  const isError = actionData && "error" in actionData && actionData.error;
   const navigate = useNavigate();
   const { revalidate } = useRevalidator();
 
@@ -399,7 +403,7 @@ export default function ReturnDetailPage() {
   // revalidation (NOT window.location.reload, which triggers a hard page reload
   // and can flicker through the root ErrorBoundary — the "null page" issue).
   useEffect(() => {
-    if (fetcher.data?.success && fetcher.state === "idle") {
+    if (isSuccess && fetcher.state === "idle") {
       revalidate();
     }
   }, [fetcher.data, fetcher.state]);
@@ -465,7 +469,7 @@ export default function ReturnDetailPage() {
                   <BlockStack gap="200" align="end">
                     {r.status === "PENDING" && (
                       <>
-                        {!hasToken ? (
+                        {!token ? (
                           <BlockStack gap="200" align="end">
                             <Box background="bg-surface-secondary" borderWidth="025" borderColor="border" padding="400" borderRadius="300" width="100%">
                               <BlockStack gap="300">
@@ -501,10 +505,10 @@ export default function ReturnDetailPage() {
                             </InlineStack>
                             <div style={{ minWidth: 240, maxWidth: 260 }}>
                               <InlineStack gap="200" align="end" wrap={true}>
-                              <Button variant="primary" tone="success" onClick={() => fetcher.submit({ _action: "approve", confirmationToken: actionData.token }, { method: "post" })} loading={fetcher.state !== "idle"}>
+                              <Button variant="primary" tone="success" onClick={() => fetcher.submit({ _action: "approve", confirmationToken: token }, { method: "post" })} loading={fetcher.state !== "idle"}>
                                 Approve return
                               </Button>
-                              <Button tone="critical" disabled={fetcher.state !== "idle"} onClick={() => fetcher.submit({ _action: "deny", confirmationToken: actionData.token }, { method: "post" })}>
+                              <Button tone="critical" disabled={fetcher.state !== "idle"} onClick={() => fetcher.submit({ _action: "deny", confirmationToken: token }, { method: "post" })}>
                                 Deny return
                               </Button>
                             </InlineStack>
@@ -583,8 +587,8 @@ export default function ReturnDetailPage() {
                       <Text variant="bodyMd" as="span" fontWeight="bold">
                         {item.title}
                       </Text>
-                      <Text variant="bodyMd" as="span" style={{ whiteSpace: "nowrap" }}>
-                        x{item.quantity} {item.price && `$${item.price}`}
+                      <Text variant="bodyMd" as="span">
+                        <span style={{ whiteSpace: "nowrap" }}>x{item.quantity} {item.price && `$${item.price}`}</span>
                       </Text>
                     </InlineStack>
                     {item.sku && <Tag>{item.sku}</Tag>}
@@ -608,7 +612,7 @@ export default function ReturnDetailPage() {
                   {r.fraudSignals.map((s) => (
                     <InlineStack key={s.id} gap="200">
                       <Badge tone={s.score > 0.5 ? "critical" : "warning"}>
-                        {(s.score * 100).toFixed(0)}%
+                        {`${(s.score * 100).toFixed(0)}%`}
                       </Badge>
                       <Text variant="bodyMd" as="span">{s.signal}</Text>
                     </InlineStack>
@@ -631,9 +635,9 @@ export default function ReturnDetailPage() {
                           {log.actor}
                         </Text>
                         <Tag>{log.action}</Tag>
-                        <Text variant="bodySm" as="span" tone="subdued" style={{ marginLeft: "auto" }}>
-                          {new Date(log.createdAt).toLocaleString()}
-                        </Text>
+                        <span style={{ marginLeft: "auto" }}>
+                          <Text variant="bodySm" as="span" tone="subdued">{new Date(log.createdAt).toLocaleString()}</Text>
+                        </span>
                       </InlineStack>
                     </BlockStack>
                   ))}

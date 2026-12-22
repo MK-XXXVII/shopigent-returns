@@ -5,7 +5,6 @@ import prisma from "../lib/db.server";
 
 export const action = async ({ request }: ActionFunctionArgs) => {
   const authHeader = request.headers.get("authorization");
-  const body = await request.json().catch(() => ({}));
   if (!authHeader?.startsWith("Bearer ")) return json({ error: "Unauthorized" }, { status: 401 });
   const key = authHeader.slice(7);
   const expectedHash = crypto.createHash("sha256").update(key).digest("hex");

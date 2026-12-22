@@ -4,7 +4,6 @@
 
 const RELAY_URL = process.env.MAIL_RELAY_URL || "http://localhost:8787/send";
 const RELAY_KEY = process.env.MAIL_RELAY_KEY || "";
-const FROM = process.env.EMAIL_FROM || "Shopigent Returns <returns@shopigent.com>";
 
 interface EmailPayload {
   to: string;
