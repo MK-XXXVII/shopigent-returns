@@ -1,11 +1,24 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Prisma } from "@prisma/client";
+import { createHmac, randomBytes } from "node:crypto";
 
 // Synthetic order fixture only. No network, email, or database access.
 process.env.NODE_ENV = "test";
+const origin = "https://example.invalid";
+const shop = "example.myshopify.com";
+const secret = randomBytes(32).toString("hex");
+process.env.SHOPIFY_API_SECRET = secret;
+process.env.SHOPIFY_APP_URL = origin;
+const sessionToken = randomBytes(32).toString("base64url");
+const digest = (...parts) => createHmac("sha256", secret).update(JSON.stringify(["returns/v1", ...parts])).digest("hex");
 const writes = [];
-const tx = { returnRequest: {
+const tx = { portalSession: {
+  findUnique: async ({ where }) => where.tokenHash === digest("session", sessionToken) ? {
+    ...where, shop, contactHash: digest("contact", shop, email), expiresAt: new Date(Date.now() + 60_000),
+  } : null,
+  deleteMany: async () => ({ count: 1 }),
+}, returnRequest: {
   findFirst: async () => null,
   create: async ({ data }) => {
     writes.push(data);
@@ -33,14 +46,15 @@ async function submit(t, selections, orders = [order], status = 200, change = ()
   const body = new FormData();
   for (const [key, value] of Object.entries({
     _action: "submit_return", shop: "example.myshopify.com", email,
-    customerEmail: email, reason: "other", orderId: "101", orderName2: "ignored",
+    reason: "other", orderId: "101", orderName2: "ignored",
   })) body.set(key, value);
   for (const [key, quantity] of selections) {
     body.append("selectedItemIds", key);
     if (quantity !== null) body.append(`returnQty:${key}`, quantity);
   }
   change(body);
-  return action({ request: new Request("https://example.invalid/return", { method: "POST", body }) });
+  const headers = { origin, cookie: `__Host-returns-session=${sessionToken}` };
+  return action({ request: new Request(`${origin}/return`, { method: "POST", body, headers }) });
 }
 
 test("only complete selections with whole quantities within the remaining order quantity are accepted", async (t) => {

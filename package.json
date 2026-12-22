@@ -10,7 +10,7 @@
     "lint": "eslint . --max-warnings=0",
     "prisma": "prisma",
     "vite": "vite",
-    "test": "node --import tsx --test tests/unit/*.test.mjs",
+    "test": "node --import tsx --test tests/unit/*.test.mjs tests/integration/*.test.mjs",
     "typecheck": "tsc --noEmit",
     "check": "npm run setup && npm run typecheck && npm run lint && npm test && npm run build"
   },
@@ -38,6 +38,8 @@
     "zod": "^3.23.8"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.3",
+    "@electric-sql/pglite-socket": "0.3.4",
     "@eslint/js": "^10.0.1",
     "@types/node": "^22.2.0",
     "@types/react": "^18.2.31",

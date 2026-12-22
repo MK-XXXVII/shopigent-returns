@@ -46,10 +46,10 @@ export async function sendEmail(payload: EmailPayload): Promise<boolean> {
       return false;
     }
 
-    console.log(`[email] Sent to ${payload.to}: ${payload.subject}`);
+    // Do not log recipients or message contents.
     return true;
-  } catch (err: any) {
-    console.error(`[email] Error: ${err.message}`);
+  } catch {
+    console.error("[email] Relay unavailable");
     return false;
   }
 }
