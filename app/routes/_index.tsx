@@ -14,11 +14,13 @@ import {
 import { TitleBar } from "@shopify/app-bridge-react";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
+import { recordReinstall } from "../lib/privacy.server";
 import { ensureReturnsWebhook } from "../lib/returns-webhook.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await shopify.authenticate.admin(request);
   const shop = session.shop;
+  await recordReinstall(prisma, shop, session.id);
 
   // Re-register webhooks — ensures returns/update is active (REST API, reliable)
   try {
