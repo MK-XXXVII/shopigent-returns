@@ -121,6 +121,17 @@ export async function tryRefreshToken(shop: string): Promise<string | null> {
   }
 }
 
+// Do not treat upstream failures as an empty order history, including after a retry.
+async function readOrderResponse(response: Response) {
+  if (!response.ok) throw new Error("Order lookup unavailable");
+  const body: unknown = await response.json();
+  if (!body || typeof body !== "object" || "errors" in body || "error" in body ||
+      !("orders" in body) || !Array.isArray(body.orders)) {
+    throw new Error("Invalid order response");
+  }
+  return { orders: body.orders as unknown[] };
+}
+
 // Look up a customer's orders by email using REST orders endpoint
 export async function getOrdersByEmail(shop: string, accessToken: string, email: string) {
   const url = `https://${shop}/admin/api/${API_VERSION}/orders.json?email=${encodeURIComponent(email)}&status=any&limit=50`;
@@ -133,10 +144,10 @@ export async function getOrdersByEmail(shop: string, accessToken: string, email:
       const retryResp = await fetch(url, {
         headers: { "X-Shopify-Access-Token": refreshed },
       });
-      return retryResp.json();
+      return readOrderResponse(retryResp);
     }
   }
-  return response.json();
+  return readOrderResponse(response);
 }
 
 // Execute a refund via GraphQL mutation

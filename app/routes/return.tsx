@@ -3,9 +3,11 @@ import { useLoaderData, useFetcher } from "@remix-run/react";
 import { Card, BlockStack, Text, TextField, Button, Banner, InlineStack, Select } from "@shopify/polaris";
 import { useState } from "react";
 import prisma from "../lib/db.server";
+import { reservePortalReturns } from "../lib/portal-requests.server";
 import { sendEmail } from "../lib/email.server";
 import { shouldBypassOtp, generateDevOtp } from "../lib/otp-dev.server";
 import { getOrdersByEmail } from "../lib/shopify-admin.server";
+import { portalFields, portalOrders, readSelection, resolveSelection } from "../lib/portal-orders.server";
 import { createShopifyReturn, approveShopifyReturn } from "../lib/shopify-return.server";
 import { generateAndEmailReturnLabel } from "../lib/return-label-notify.server";
 import { loadFraudRules, evaluateFraudRules } from "../lib/fraud-rules.server";
@@ -33,16 +35,11 @@ function generateOtpCode(): string {
 export const action = async ({ request }: ActionFunctionArgs) => {
   const formData = await request.formData();
   const _action = formData.get("_action") as string;
-  const shop = formData.get("shop") as string || "";
-  const email = (formData.get("email") as string || "").trim().toLowerCase();
-
-  if (!shop) {
-    return json({ error: "Missing store information. Please use the link provided by the store." });
+  const fields = portalFields(formData);
+  if (!fields) {
+    return json({ error: "Please check your email address and use the link provided by the store." }, { status: 400 });
   }
-
-  if (!email) {
-    return json({ error: "Email is required." });
-  }
+  const { shop, email } = fields;
 
   // Get the store's offline session
   const session = await prisma.session.findFirst({
@@ -127,24 +124,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // ─── Look up orders by email via Shopify API ──────────────
     try {
       const orderResult = await getOrdersByEmail(shop, session.accessToken, email);
-      const allOrders = (orderResult?.orders || []).map((o: any) => ({
-        id: String(o.id),
-        name: o.name,
-        createdAt: o.created_at,
-        total: o.total_price || o.total_price_set?.shop_money?.amount || "0",
-        currency: o.currency || "USD",
-        fulfilled: o.fulfillment_status === "fulfilled",
-        items: (o.line_items || []).map((li: any) => ({
-          id: String(li.id),
-          variantId: `gid://shopify/ProductVariant/${li.variant_id}`,
-          title: li.title,
-          quantity: li.quantity,
-          price: li.price || "0",
-          sku: li.sku || "",
-        })),
-      }));
-
-      const customerName = allOrders.length > 0 ? (allOrders[0].customerName || email.split("@")[0]) : email.split("@")[0];
+      const allOrders = portalOrders(orderResult.orders, email);
+      const customerName = email.split("@")[0];
 
       return json({
         verified: true,
@@ -153,8 +134,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         orders: allOrders,
         message: `Found ${allOrders.length} order(s). Select the items you want to return.`,
       });
-    } catch (err: any) {
-      console.error(`[portal] Order lookup failed for ${email}:`, err.message);
+    } catch {
+      console.error("[portal] Order lookup failed");
       return json({ error: "Unable to look up orders. Please try again or contact support." });
     }
   }
@@ -197,107 +178,43 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   // ─── Submit Return ─────────────────────────────────────────
   if (_action === "submit_return") {
-    const customerName = formData.get("customerName") as string;
-    const customerEmail = formData.get("customerEmail") as string;
-    const reason = formData.get("reason") as string;
-
-    // Parse selected items grouped by order
-    const selectedItemIds = formData.getAll("selectedItemIds") as string[];
-    const orderIds = formData.getAll("orderId") as string[];
-    const orderNames = formData.getAll("orderName2") as string[];
-
-    // Group selected item IDs by order, with quantities
-    const orderData = new Map<string, { orderName: string; items: { itemId: string; qty: number }[] }>();
-    for (let i = 0; i < orderIds.length; i++) {
-      orderData.set(orderIds[i], { orderName: orderNames[i] || orderIds[i], items: [] });
+    const selection = readSelection(formData);
+    if (!selection) {
+      return json({ error: "Select items, whole quantities and a reason for your return." }, { status: 400 });
     }
-    for (const fullItemId of selectedItemIds) {
-      const [orderId, ...rest] = fullItemId.split(":");
-      const realItemId = rest.join(":");
-      if (orderData.has(orderId)) {
-        // Get the quantity for this item
-        const qtyKey = `returnQty:${orderId}:${realItemId}`;
-        const qty = parseInt(formData.get(qtyKey) as string) || 1;
-        orderData.get(orderId)!.items.push({ itemId: realItemId, qty });
-      }
+    const customerEmail = email;
+    const customerName = email.split("@")[0];
+    const { reason } = selection;
+    const lookup = await getOrdersByEmail(shop, session.accessToken, customerEmail).catch(() => null);
+    if (!lookup) {
+      return json({ error: "Unable to check your orders right now. Please try again later." }, { status: 503 });
     }
-
-    if (orderData.size === 0) {
-      return json({ error: "Please select items to return." });
+    const resolved = resolveSelection(selection, portalOrders(lookup.orders, customerEmail));
+    if (!resolved) {
+      return json({ error: "These items or quantities are no longer available. Please check your selection." }, { status: 400 });
+    }
+    let created;
+    try {
+      created = await reservePortalReturns(prisma, { shop, customerEmail, customerName, reason }, resolved);
+    } catch {
+      console.error("[portal] Unable to reserve return batch");
+      return json({ error: "Unable to save your request right now. Please try again later." }, { status: 503 });
+    }
+    if (!created) {
+      return json({ error: "An order you selected already has an active return." }, { status: 409 });
     }
 
-    // Look up actual items from Shopify API
-    const orderResult = await getOrdersByEmail(shop, session.accessToken, customerEmail);
-    const shopifyOrders = orderResult?.orders || [];
-
-    // Duplicate check: only consider orders that STILL EXIST in Shopify.
-    // If a Shopify order was deleted, its leftover return record in our DB
-    // should NOT block a new return — so we intersect the selected orderIds
-    // with the orders Shopify actually returned for this customer.
-    const liveOrderIds = new Set(shopifyOrders.map((o: any) => String(o.id)));
-    const orderIdsForCheck = Array.from(orderData.keys()).filter((id) => liveOrderIds.has(id));
-    const existingReturns = await prisma.returnRequest.findMany({
-      where: {
-        shop,
-        orderId: { in: orderIdsForCheck },
-        status: { in: ["PENDING", "APPROVED", "SHIPPED", "EXCHANGE"] },
-      },
-    });
-    if (existingReturns.length > 0) {
-      const alreadyReturned: { orderName?: string | null; itemTitles: string[] }[] = existingReturns.map((er) => ({
-        orderName: er.orderName,
-        itemTitles: (er.items as any[]).map((i: any) => i.title || i.id),
-      }));
-      return json({
-        error: "Items in these orders already have an active return request.",
-        duplicateNote: alreadyReturned
-          .map((d) => `${d.orderName || ""}: ${d.itemTitles.join(", ")}`)
-          .join(" | "),
-      });
-    }
-
-    let createdCount = 0;
+    const createdCount = created.length;
     let anyAutoApproved = false;
-    for (const [orderId, data] of orderData) {
-      if (data.items.length === 0) continue;
-
-      // Find matching items from Shopify API
-      const shopifyOrder = shopifyOrders.find((o: any) => String(o.id) === orderId);
-      const selectedItems = shopifyOrder
-        ? data.items.map((req: { itemId: string; qty: number }) => {
-            const li = (shopifyOrder.line_items || []).find((l: any) => String(l.id) === req.itemId);
-            return li ? {
-              id: String(li.id),
-              variantId: `gid://shopify/ProductVariant/${li.variant_id}`,
-              title: li.title,
-              quantity: req.qty,
-              price: li.price || "0",
-              sku: li.sku || "",
-            } : null;
-          }).filter(Boolean)
-        : [];
-
-      if (selectedItems.length === 0) continue;
-
-      const returnRec = await prisma.returnRequest.create({
-        data: {
-          shop,
-          orderId,
-          orderName: data.orderName,
-          customerEmail,
-          customerName,
-          items: selectedItems,
-          reason,
-          status: "PENDING",
-        },
-      });
+    for (const { record: returnRec, items: selectedItems } of created) {
+      const { orderId } = returnRec;
 
       // Auto-approve if policy matches
       const policies = await prisma.policy.findMany({
         where: { shop, isActive: true },
         orderBy: { priority: "asc" },
       });
-      const totalAmount = selectedItems.reduce((s: number, i: any) => s + (parseFloat(i.price || "0") * (i.quantity || 0)), 0);
+      const totalAmount = selectedItems.reduce((sum, item) => sum + Number(item.price) * item.quantity, 0);
 
       // ── Fraud rule evaluation (custom rules + signals) ──────
       const shopRec = await prisma.shop.findUnique({ where: { shop } });
@@ -363,7 +280,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
               sess = await prisma.session.findFirst({ where: { shop } });
             }
             if (sess?.accessToken) {
-              const variantItems = selectedItems.map((i: any) => ({
+              const variantItems = selectedItems.map((i) => ({
                 variantId: i.variantId,
                 quantity: i.quantity,
               }));
@@ -412,11 +329,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           break;
         }
       }
-      createdCount++;
-    }
-
-    if (createdCount === 0) {
-      return json({ error: "No valid items selected. Please try again." });
     }
 
     return json({
@@ -609,9 +521,7 @@ export default function ReturnPortal() {
             <fetcher.Form method="post">
               <input type="hidden" name="_action" value="submit_return" />
               <input type="hidden" name="shop" value={shop} />
-              <input type="hidden" name="customerName" value={customer?.name || ""} />
               <input type="hidden" name="email" value={data.email || ""} />
-              <input type="hidden" name="customerEmail" value={data.email || ""} />
               <BlockStack gap="300">
                 <Text variant="bodyMd" as="p">{data.message}</Text>
                 {orders.map((order: any) => {
@@ -625,8 +535,6 @@ export default function ReturnPortal() {
                             {new Date(order.createdAt).toLocaleDateString()} · {order.currency} ${orderTotal.toFixed(2)}
                           </Text>
                         </InlineStack>
-                        <input type="hidden" name="orderId" value={order.id} />
-                        <input type="hidden" name="orderName2" value={order.name} />
                         <Text variant="bodySm" as="p" fontWeight="bold">Select items to return:</Text>
                         {order.items.map((item: any) => (
                           <InlineStack key={item.id} gap="200" align="space-between" blockAlign="center" wrap={false}>
