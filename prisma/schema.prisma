@@ -160,10 +160,35 @@ model Shop {
   domain        String?
   planName      String?
   planStatus    String?
+  subscriptionId String?
+  subscriptionUpdatedAt DateTime?
   installedAt   DateTime  @default(now())
   uninstalledAt DateTime?
   mcpApiKeyHash String? @unique
   config        Json      @default("{}")
 
   @@index([shop])
+}
+
+// Only delivery metadata, never a webhook body or customer identity.
+model WebhookReceipt {
+  shop      String
+  topic     String
+  eventId   String
+  createdAt DateTime @default(now())
+
+  @@id([shop, topic, eventId])
+  @@index([createdAt])
+}
+
+// Only references for the operator queue. Do not copy the customer's data into a snapshot.
+model PrivacyRequest {
+  shop          String
+  requestId     String
+  contactHashes String[]
+  returnIds     String[]
+  createdAt     DateTime @default(now())
+
+  @@id([shop, requestId])
+  @@index([createdAt])
 }

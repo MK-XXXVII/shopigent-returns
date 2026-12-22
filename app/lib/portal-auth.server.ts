@@ -16,7 +16,7 @@ function digest(purpose: string, ...parts: string[]) {
   return createHmac("sha256", key).update(JSON.stringify(["returns/v1", purpose, ...parts])).digest("hex");
 }
 
-function scope({ shop, email }: Contact) {
+export function scope({ shop, email }: Contact) {
   return { shop, contactHash: digest("contact", shop, email) };
 }
 
