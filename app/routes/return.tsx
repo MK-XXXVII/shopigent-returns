@@ -4,8 +4,9 @@ import { Card, BlockStack, Text, TextField, Button, Banner, InlineStack, Select 
 import { useState } from "react";
 import prisma from "../lib/db.server";
 import { reservePortalReturns } from "../lib/portal-requests.server";
-import { sendEmail } from "../lib/email.server";
-import { shouldBypassOtp, generateDevOtp } from "../lib/otp-dev.server";
+import {
+  portalIdentity, portalOriginAllowed, requestCode, sessionCookie, verifyCode,
+} from "../lib/portal-auth.server";
 import { getOrdersByEmail } from "../lib/shopify-admin.server";
 import { portalFields, portalOrders, readSelection, resolveSelection } from "../lib/portal-orders.server";
 import { createShopifyReturn, approveShopifyReturn } from "../lib/shopify-return.server";
@@ -25,21 +26,36 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const rec = await prisma.shop.findUnique({ where: { shop } }).catch(() => null);
     storeName = rec?.name || "";
   }
-  return json({ shop, storeName });
+  return json({ shop, storeName }, { headers: { "Cache-Control": "private, no-store" } });
 };
 
-function generateOtpCode(): string {
-  return Math.floor(100000 + Math.random() * 900000).toString();
-}
-
+// Do not cache order data, authentication errors or the Set-Cookie response.
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const formData = await request.formData();
-  const _action = formData.get("_action") as string;
+  const response = await handlePortal(request).catch(() => {
+    console.error("[portal] Request could not be completed");
+    return json({ error: "The returns portal is temporarily unavailable. Please try again later." }, { status: 503 });
+  });
+  response.headers.set("Cache-Control", "private, no-store");
+  return response;
+};
+
+async function handlePortal(request: Request) {
+  if (!portalOriginAllowed(request)) return json({ error: "Please reopen the store's returns link." }, { status: 403 });
+  const formData = await request.formData().catch(() => null);
+  if (!formData || formData.getAll("_action").length !== 1) return json({ error: "Invalid request." }, { status: 400 });
+  const _action = formData.get("_action");
+  if (_action !== "request_otp" && _action !== "verify_otp" && _action !== "submit_return" && _action !== "retry_orders") {
+    return json({ error: "Invalid action." }, { status: 400 });
+  }
   const fields = portalFields(formData);
-  if (!fields) {
+  const shops = new URL(request.url).searchParams.getAll("shop");
+  if (!fields || shops.length > 1 || (shops.length && shops[0] !== fields.shop) || formData.has("customerEmail")) {
     return json({ error: "Please check your email address and use the link provided by the store." }, { status: 400 });
   }
   const { shop, email } = fields;
+  const protectedAction = _action === "submit_return" || _action === "retry_orders";
+  const identity = protectedAction ? await portalIdentity(prisma, request, fields) : null;
+  if (protectedAction && !identity) return signInAgain();
 
   // Get the store's offline session
   const session = await prisma.session.findFirst({
@@ -50,78 +66,33 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return json({ error: "Store is not connected. Please try again later." }, { status: 400 });
   }
 
-  // ─── Step 1: Request OTP ───────────────────────────────────
   if (_action === "request_otp") {
-    // No customer lookup needed — send OTP directly
-    // Order lookup happens after OTP verification
-    // (GraphQL customers query requires protected customer data approval)
-
-    // Generate and store OTP code
-    const code = shouldBypassOtp(email) ? generateDevOtp() : generateOtpCode();
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
-
-    // Invalidate any previous unused codes for this shop+email
-    await prisma.otpCode.updateMany({
-      where: { shop, email, used: false },
-      data: { used: true },
-    });
-
-    await prisma.otpCode.create({
-      data: { shop, email, code, expiresAt },
-    });
-
-    // Send OTP via email — skip entirely for dev bypass emails
-    const isBypass = shouldBypassOtp(email);
-    let sent = false;
-    if (!isBypass) {
-      sent = await sendEmail({
-        to: email,
-        subject: `Your verification code — Shopigent Returns`,
-        html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:20px">
-        <h2 style="color:#7C3AED">Shopigent Returns</h2>
-        <p>Your verification code is:</p>
-        <div style="font-size:32px;font-weight:bold;letter-spacing:6px;text-align:center;padding:16px;background:#f3f0ff;border-radius:8px;margin:16px 0;color:#7C3AED">${code}</div>
-        <p>This code expires in <strong>10 minutes</strong>.</p>
-        <hr><p style="color:#666;font-size:12px">Shopigent Returns — AI-powered return management</p>
-      </div>`,
-      });
+    const result = await requestCode(prisma, fields);
+    if (result.status === "limited") {
+      return json({ error: "Please wait before requesting another code." }, { status: 429 });
     }
-
-    if (!sent && !isBypass) {
-      return json({ error: "Failed to send verification email. Please try again." });
+    if (result.status === "failed") {
+      return json({ error: "We couldn't send your code. Please try again later." }, { status: 503 });
     }
-
-    // Dev bypass: return the OTP code so the tester can use it
-    if (isBypass) {
-      return json({ otpSent: true, email, devOtp: code, devMessage: "DEV MODE: Use code 123456 to verify" });
-    }
-
-    return json({ otpSent: true, email });
+    return json({ otpSent: true, email, challengeId: result.id });
   }
 
-  // ─── Step 2: Verify OTP ────────────────────────────────────
+  let token: string | null = null;
   if (_action === "verify_otp") {
-    const code = (formData.get("code") as string || "").trim();
-
-    if (!code || code.length !== 6) {
-      return json({ error: "Please enter the 6-digit code sent to your email." });
+    const id = formData.get("challengeId");
+    const code = formData.get("code");
+    if (typeof id !== "string" || typeof code !== "string" || formData.getAll("challengeId").length !== 1 ||
+        formData.getAll("code").length !== 1) return signInAgain();
+    token = await verifyCode(prisma, fields, request, id, code.trim());
+    if (!token) {
+      return json({ otpSent: true, email, challengeId: id.slice(0, 36), error: "Check the code or request a new one." }, { status: 401 });
     }
+  }
 
-    const otp = await prisma.otpCode.findFirst({
-      where: { shop, email, code, used: false, expiresAt: { gte: new Date() } },
-    });
-
-    if (!otp) {
-      return json({ error: "Invalid or expired code. Please request a new one." });
-    }
-
-    // Mark as used
-    await prisma.otpCode.update({
-      where: { id: otp.id },
-      data: { used: true },
-    });
-
-    // ─── Look up orders by email via Shopify API ──────────────
+  // A transient Shopify error must not force another email or extend the session.
+  if (token || (_action === "retry_orders" && identity)) {
+    const headers = new Headers();
+    if (token) headers.set("Set-Cookie", sessionCookie(token));
     try {
       const orderResult = await getOrdersByEmail(shop, session.accessToken, email);
       const allOrders = portalOrders(orderResult.orders, email);
@@ -133,57 +104,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         email,
         orders: allOrders,
         message: `Found ${allOrders.length} order(s). Select the items you want to return.`,
-      });
+      }, { headers });
     } catch {
       console.error("[portal] Order lookup failed");
-      return json({ error: "Unable to look up orders. Please try again or contact support." });
+      return json({ retryOrders: true, email, error: "We couldn't load your orders. Please try again." }, { status: 503, headers });
     }
   }
 
-  // ─── Step 3: Look up order by number (reference only) ─────
-  if (_action === "lookup_order") {
-    const orderName = (formData.get("orderName") as string || "").trim();
-
-    if (!orderName) {
-      return json({ error: "Please enter your order number." });
-    }
-
-    // Format the order name (e.g., "1001" → "#1001")
-    const formatted = orderName.startsWith("#") ? orderName : `#${orderName}`;
-
-    // Don't query Shopify API (protected customer data).
-    // Accept the order number for reference; customer will enter items manually.
-    // The MCP agent will validate the order when processing the return.
-
-    // Create a mock order with the order name so the UI can show the item entry form
-    const mockOrder = {
-      id: orderName,
-      name: formatted,
-      createdAt: new Date().toISOString(),
-      total: "0",
-      currency: "USD",
-      fulfilled: false,
-      items: [], // customer will add items manually
-    };
-
-    return json({
-      verified: true,
-      customer: { name: email.split("@")[0] },
-      orders: [mockOrder],
-      email,
-      manualEntry: true, // flag to show manual item entry form
-      message: `Order ${formatted} noted. Now add the items you want to return.`,
-    });
-  }
-
-  // ─── Submit Return ─────────────────────────────────────────
-  if (_action === "submit_return") {
+  if (_action === "submit_return" && identity) {
     const selection = readSelection(formData);
     if (!selection) {
       return json({ error: "Select items, whole quantities and a reason for your return." }, { status: 400 });
     }
-    const customerEmail = email;
-    const customerName = email.split("@")[0];
+    const customerEmail = identity.email;
     const { reason } = selection;
     const lookup = await getOrdersByEmail(shop, session.accessToken, customerEmail).catch(() => null);
     if (!lookup) {
@@ -195,11 +128,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     let created;
     try {
-      created = await reservePortalReturns(prisma, { shop, customerEmail, customerName, reason }, resolved);
+      created = await reservePortalReturns(prisma, identity, reason, resolved);
     } catch {
       console.error("[portal] Unable to reserve return batch");
       return json({ error: "Unable to save your request right now. Please try again later." }, { status: 503 });
     }
+    if (created === "expired") return signInAgain();
     if (!created) {
       return json({ error: "An order you selected already has an active return." }, { status: 409 });
     }
@@ -334,11 +268,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return json({
       success: true,
       message: `${createdCount} return request${createdCount > 1 ? "s" : ""} submitted${anyAutoApproved ? " and auto-approved!" : "!"} We'll review ${createdCount > 1 ? "them" : "it"} shortly.`,
-    });
+    }, { headers: { "Set-Cookie": sessionCookie() } });
   }
 
-  return json({ error: "Invalid action" });
-};
+  return signInAgain();
+}
+
+function signInAgain() {
+  return json({ error: "Please verify your email again." }, { status: 401 });
+}
 
 export default function ReturnPortal() {
   const { shop, storeName } = useLoaderData<typeof loader>();
@@ -353,6 +291,9 @@ export default function ReturnPortal() {
   const isSubmitting = fetcher.state === "submitting";
 
   // Determine current step
+  const retryEmail = data && "retryOrders" in data && data.retryOrders === true &&
+    "email" in data && typeof data.email === "string" ? data.email : undefined;
+  const retryOrders = Boolean(retryEmail);
   const otpSent = data && "otpSent" in data && data.otpSent === true;
   const verified = data && "verified" in data && data.verified === true;
   const success = data && "success" in data && data.success === true;
@@ -361,7 +302,7 @@ export default function ReturnPortal() {
   const customer = verified ? data.customer : undefined;
 
   // Step indicator state
-  const step = success ? 4 : verified ? 3 : otpSent ? 2 : 1;
+  const step = success ? 4 : verified || retryOrders ? 3 : otpSent ? 2 : 1;
 
   if (success) {
     return (
@@ -449,12 +390,13 @@ export default function ReturnPortal() {
         <BlockStack gap="400">
           <BlockStack gap="200">
             <Text variant="headingLg" as="h1" fontWeight="bold" alignment="center">
-              {!otpSent && !verified && "Start a Return"}
+              {!otpSent && !verified && !retryOrders && "Start a Return"}
+              {retryOrders && "Find Your Orders"}
               {otpSent && !verified && "Verify Your Email"}
               {verified && "Select Items to Return"}
             </Text>
             <Text variant="bodyMd" as="p" tone="subdued" alignment="center">
-              {!otpSent && !verified && "Enter your email to receive a verification code."}
+              {!otpSent && !verified && !retryOrders && "Enter your email to receive a verification code."}
               {otpSent && !verified && `Enter the 6-digit code we sent to ${data.email || email}.`}
               {verified && `Welcome${customer?.name ? `, ${customer.name}` : ""}! Choose the items you'd like to return.`}
             </Text>
@@ -464,12 +406,17 @@ export default function ReturnPortal() {
             <Banner tone="critical">{error}</Banner>
           )}
 
-          {data && "devMessage" in data && typeof data.devMessage === "string" && data.devMessage && (
-            <Banner tone="info">{data.devMessage}</Banner>
+          {retryOrders && (
+            <fetcher.Form method="post">
+              <input type="hidden" name="_action" value="retry_orders" />
+              <input type="hidden" name="shop" value={shop} />
+              <input type="hidden" name="email" value={retryEmail} />
+              <Button submit variant="primary" loading={isSubmitting}>Try again</Button>
+            </fetcher.Form>
           )}
 
           {/* Step 1: Request OTP */}
-          {!otpSent && !verified && (
+          {!otpSent && !verified && !retryOrders && (
             <fetcher.Form method="post">
               <input type="hidden" name="_action" value="request_otp" />
               <input type="hidden" name="shop" value={shop} />
@@ -497,6 +444,7 @@ export default function ReturnPortal() {
               <input type="hidden" name="_action" value="verify_otp" />
               <input type="hidden" name="shop" value={shop} />
               <input type="hidden" name="email" value={data.email || email} />
+              <input type="hidden" name="challengeId" value={data.challengeId} />
               <BlockStack gap="300">
                 <TextField
                   label="Verification Code"
@@ -512,6 +460,7 @@ export default function ReturnPortal() {
                 <Button submit variant="primary" loading={isSubmitting && fetcher.formData?.get("_action") === "verify_otp"} disabled={code.length !== 6}>
                   Verify & Look Up Orders
                 </Button>
+                <Button variant="plain" onClick={() => window.location.reload()}>Start over</Button>
               </BlockStack>
             </fetcher.Form>
           )}

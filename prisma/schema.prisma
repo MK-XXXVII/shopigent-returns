@@ -86,6 +86,32 @@ model Policy {
   @@index([shop, isActive])
 }
 
+// Single-use portal credentials are isolated from Shopify Admin sessions.
+model PortalChallenge {
+  id          String   @id
+  shop        String
+  contactHash String
+  codeHash    String?
+  delivered   Boolean  @default(false)
+  attempts    Int      @default(0)
+  createdAt   DateTime @default(now())
+  expiresAt   DateTime
+
+  @@index([shop, contactHash, createdAt])
+  @@index([shop, createdAt])
+  @@index([createdAt])
+}
+
+model PortalSession {
+  tokenHash   String   @id
+  shop        String
+  contactHash String
+  expiresAt   DateTime
+
+  @@index([expiresAt])
+}
+
+// Kept for a non-destructive cutover. The portal never reads legacy codes.
 model OtpCode {
   id        String   @id @default(uuid())
   shop      String

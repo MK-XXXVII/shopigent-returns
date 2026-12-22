@@ -1,11 +1,14 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PortalOrder } from "./portal-orders.server";
+import type { portalIdentity } from "./portal-auth.server";
 
-type Details = { shop: string; customerEmail: string; customerName: string; reason: string };
+type Identity = NonNullable<Awaited<ReturnType<typeof portalIdentity>>>;
 
 // Keep Shopify, policy and notification side effects outside the retried transaction.
-export async function reservePortalReturns(db: PrismaClient, details: Details, orders: PortalOrder[]) {
+export async function reservePortalReturns(db: PrismaClient, identity: Identity, reason: string, orders: PortalOrder[]) {
+  const { shop, email, tokenHash, contactHash } = identity;
+  const details = { shop, customerEmail: email, customerName: email.split("@")[0], reason };
   const orderIds = orders.map(({ orderId }) => orderId);
   if (!orders.length || new Set(orderIds).size !== orders.length) throw new Error("Invalid order batch");
 
@@ -22,6 +25,11 @@ export async function reservePortalReturns(db: PrismaClient, details: Details, o
         });
         if (existing) return null;
 
+        // Consume once with the writes. Rollback restores the session on failure.
+        const claim = await tx.portalSession.deleteMany({
+          where: { tokenHash, shop, contactHash, expiresAt: { gt: new Date() } },
+        });
+        if (claim.count !== 1) return "expired" as const;
         const created = [];
         for (const order of orders) {
           const record = await tx.returnRequest.create({
