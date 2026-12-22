@@ -2,7 +2,8 @@
   "name": "shopigent-returns",
   "private": true,
   "scripts": {
-    "build": "remix vite:build",
+    "build": "remix vite:build && npm run test:routes",
+    "test:routes": "node --test tests/production-routes.test.mjs",
     "dev": "shopify app dev",
     "start": "remix-serve ./build/server/index.js",
     "setup": "prisma generate",
