@@ -188,6 +188,38 @@ test("an insert failure rolls back the session claim", async (t) => {
   assert.equal((await post(email, selection, cookie)).status, 401);
 });
 
+test("verified portal shows only the ordered variants with one bounded catalog lookup", async t => {
+  const email = "display@example.invalid";
+  const fields = await issue(email);
+  const photo = "https://cdn.shopify.com/s/files/item.jpg";
+  const queries = [];
+  const lines = Array.from({ length: 60 }, (_, i) => ({ id: i + 1, variant_id: 21 + i, title: "Sample", quantity: 2,
+    sku: "private-sku", variant_title: "Olive / M", price: "7.25" }));
+  const foreign = { id: 33, name: "#33", email: "elsewhere@example.invalid", line_items: [{ ...lines[0], variant_id: 9999 }] };
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    if (new URL(input).pathname.endsWith("/orders.json")) return Response.json({ orders: [foreign, { id: 101, name: "#101", email, line_items: lines }] });
+    const { query, variables } = JSON.parse(init.body);
+    if (!query.includes("PreventionCatalog")) return new Response(null, { status: 503 });
+    queries.push(variables.ids);
+    const nodes = [photo, "https://example.invalid/track"].map((url, i) => ({ id: variables.ids[i], displayName: "Renamed",
+      media: { nodes: [{ preview: { image: { url } } }] } }));
+    return Response.json({ data: { shop: { myshopifyDomain: queries.length === 1 ? shop : "another.myshopify.com" }, nodes } });
+  });
+  const response = await post(email, fields);
+  const data = (await response.json()).orders;
+  assert.equal(data[0].items[0].image, photo);
+  assert.equal(data[0].items[1].image, null);
+  assert.equal(data[0].items[0].title, "Sample");
+  assert.equal(data[0].items[0].variant, "Olive / M");
+  assert.equal(data[0].items.length, 60);
+  assert.equal(queries.length, 1);
+  assert.equal(queries[0].length, 50);
+  assert.ok(!queries[0].includes("gid://shopify/ProductVariant/9999"));
+  assert.doesNotMatch(JSON.stringify(data), /private-sku|gid:|example.invalid|Renamed/);
+  const retry = await post(email, { _action: "retry_orders" }, response.headers.get("set-cookie").split(";")[0]);
+  assert.equal((await retry.json()).orders[0].items[0].image, null);
+});
+
 test("an expired session cannot load orders or submit", async () => {
   const email = "expired@example.invalid";
   const verified = await post(email, await issue(email));
