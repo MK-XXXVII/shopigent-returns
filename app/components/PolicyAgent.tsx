@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useFetcher } from "@remix-run/react";
+import { Link, useFetcher } from "@remix-run/react";
 import { Badge, Banner, BlockStack, Button, Card, Checkbox, Divider, InlineStack, Text, TextField } from "@shopify/polaris";
 import type { PolicyPreview } from "../lib/agents/policy.server";
 
@@ -51,7 +51,7 @@ export function PolicyAgent() {
     setShow(true);
     const fields = { text, history: String(requested) };
     fetcher.submit(draft?.token ? { ...fields, _action: "agent_save", id: draft.id, token: draft.token }
-      : { ...fields, _action: "agent_preview" }, { method: "post" });
+      : { ...fields, _action: "agent_preview" }, { method: "post", action: "/policies" });
   }
   return <Card><BlockStack gap="300">
     <InlineStack gap="200" blockAlign="center"><Text as="h2" variant="headingMd">Policy Agent</Text><Badge>Pro</Badge></InlineStack>
@@ -66,7 +66,7 @@ export function PolicyAgent() {
     <InlineStack><Button disabled={!text.trim() || busy} loading={busy && !saving} onClick={() => submit()}>Simulate policy</Button></InlineStack>
     <div aria-live="polite">
       {result?.error && <Banner tone="warning">{result.error}</Banner>}
-      {result?.saved && <Banner tone="success">Draft saved and disabled. Review it below before enabling.</Banner>}
+      {result?.saved && <Banner tone="success">Draft saved and disabled. <Link to="/policies">Review in Policies before enabling.</Link></Banner>}
       {preview && <DraftPreview preview={preview} requested={requested} saving={saving} onSave={() => submit(preview)} />}
     </div>
   </BlockStack></Card>;

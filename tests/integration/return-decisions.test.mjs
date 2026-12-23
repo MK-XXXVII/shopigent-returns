@@ -618,6 +618,7 @@ function partnerFixture(t, tenant, handle = "growth-v2") {
     const { query, variables } = JSON.parse(opts.body);
     const credential = new Headers(opts.headers).get("x-shopify-access-token");
     fixture.calls.push({ url, query, variables, redirect: opts.redirect, expectedCredential: credential === (new URL(url).host === tenant ? key : partner) });
+    if (query.includes("PreventionCatalog")) return Response.json({ data: { shop: fixture.catalogShop ?? shop, nodes: fixture.products } });
     if (new URL(url).host === tenant) return Response.json({ data: { shop, currentAppInstallation: { app } } });
     return Response.json({ data: { activeSubscription: fixture.contract }, errors: fixture.errors });
   });
@@ -737,4 +738,62 @@ test("dashboard warns at 80%, matches billing boundaries and stops only new subm
   assert.ok((await step(row, (await step(row)).token)).success);
   assert.equal(mutations, 1);
   assert.equal((await reload(row)).status, "REFUNDED");
+});
+
+test("command center prioritizes unresolved work independently of the feed and limits merchant data", async t => {
+  const tenant = "command.myshopify.com";
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop: tenant, accessToken: key } }));
+  const fixture = partnerFixture(t, tenant, "pro-v2");
+  const { loader } = await import("../../app/routes/_index.tsx");
+  const load = async () => {
+    const result = await loader({ request: new Request(`${origin}/?shop=${other}&status=PENDING`) });
+    assert.match(result.headers.get("Cache-Control"), /no-store/);
+    const data = await result.json();
+    assert.doesNotMatch(JSON.stringify(data), /customerName|customerEmail|policyReview|operationKey|private-note|private-title|gid:|@|foreign-data/i);
+    return data;
+  };
+  const empty = await load();
+  assert.equal(empty.nextCase, null);
+  assert.equal(empty.activePolicies, 0);
+  assert.equal(empty.tier, "pro");
+  assert.equal(empty.trend.length, 7);
+  assert.equal(empty.trend.reduce((n, d) => n + d.count, 0), 0);
+  const old = days => new Date(Date.now() - days * 86400000);
+  const pending = { shop: tenant, status: "PENDING", createdAt: old(15), orderName: "#801",
+    customerEmail: email, customerName: "private-note", notes: "private-note", items: [{ ...item, title: "private-title" }] };
+  await candidate({ ...pending, shop: other, orderName: "foreign-data", createdAt: old(30) });
+  await candidate({ ...pending, operation: "exchange", operationKey: randomUUID(), createdAt: old(28) });
+  await candidate({ ...pending, shopifyReturnId: "gid://shopify/Return/900", createdAt: old(29) });
+  const next = await candidate(pending);
+  await candidate({ ...pending, createdAt: old(10), orderName: "#803", exchange: { product: "private-note" } });
+  await prisma.policy.createMany({ data: [{ shop: tenant, name: "private-note" }, { shop: other, name: "foreign-data" },
+    { shop: tenant, name: "Draft", isActive: false }] });
+  for (let i = 0; i < 12; i++) await candidate({ shop: tenant, status: "APPROVED", decidedAt: new Date(), createdAt: new Date(), customerEmail: email });
+  for (const [currency, value] of [["EUR", "18.20"], ["USD", "55.50"], ["EUR", "20.12"]]) {
+    await candidate({ shop: tenant, status: "CLOSED", operation: "exchange_complete", exchangedCurrency: currency, exchangedValue: value });
+  }
+  await candidate({ shop: tenant, status: "EXCHANGE", operation: "exchange_open", exchangedCurrency: "EUR", exchangedValue: "99" });
+  await candidate({ shop: other, status: "CLOSED", operation: "exchange_complete", exchangedCurrency: "EUR", exchangedValue: "90" });
+  fixture.products = [{ id: item.variantId, displayName: "Shirt · Large", media: { nodes: [{ preview: { image: { url: "https://cdn.shopify.com/s/files/example.jpg" } } }] } }];
+  const home = await load();
+  assert.equal(home.nextCase.id, next.id);
+  assert.equal(home.nextCase.title, "Shirt · Large");
+  assert.match(home.nextCase.image, /cdn\.shopify\.com/);
+  assert.equal(home.nextCase.updatedAt, next.updatedAt.toISOString());
+  assert.ok(home.recentReturns.every(row => row.id !== next.id));
+  assert.equal(home.activePolicies, 1);
+  assert.equal(home.stats.pendingReturns, 4);
+  assert.equal(home.stats.approvedToday, 12);
+  assert.equal(home.stats.openExchanges, 1);
+  assert.equal(home.trend.reduce((n, d) => n + d.count, 0), 16);
+  assert.deepEqual(home.retained, [{ currency: "EUR", value: "38.32", count: 2 }, { currency: "USD", value: "55.5", count: 1 }]);
+  assert.ok(fixture.calls.every(({ query }) => !/mutation|PreventionSales|returnCalculate/.test(query)));
+  assert.equal(fixture.calls.filter(({ query }) => query.includes("PreventionCatalog")).length, 1);
+  fixture.contract = null;
+  fixture.catalogShop = { myshopifyDomain: other };
+  const free = await load();
+  assert.equal(free.tier, "free");
+  assert.equal(free.nextCase.image, null);
+  assert.equal(free.nextCase.title, "Variant 2");
 });
