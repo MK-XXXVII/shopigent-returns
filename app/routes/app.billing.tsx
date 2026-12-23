@@ -56,6 +56,7 @@ export default function BillingPage() {
         <Text as="h2" variant="headingMd">AI agent access</Text>
         <Text as="p">All plans include read-only policy and return analysis through MCP.</Text>
         <Text as="p">Pro adds a 30-day breakdown of standard return reasons to help agents identify recurring issues.</Text>
+        <Text as="p">Growth and Pro include customer requests for an equal-value size or color change, subject to stock and store approval.</Text>
         <Text as="p">Growth and Pro agents can save recommendations for review. Only you can approve a return or issue a refund.</Text>
       </BlockStack></Card>
     </BlockStack>

@@ -227,7 +227,7 @@ export default function ReturnsPage() {
   });
 
   return (
-    <Page title="Returns">
+    <Page title="Returns" secondaryActions={[{ content: "Exchanges", onAction: () => navigate("/app/exchanges") }]}>
       <style>{`
         /* Filter cards: 2/line on mobile, all 5 across on wide */
         .returns-filter-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }

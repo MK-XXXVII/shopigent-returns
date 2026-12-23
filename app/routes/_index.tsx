@@ -293,7 +293,7 @@ export default function Dashboard() {
   });
 
   return (
-    <Page title="Dashboard">
+    <Page title="Dashboard" secondaryActions={[{ content: "Review exchanges", onAction: () => navigate("/app/exchanges") }]}>
       <TitleBar title="Shopigent Returns" />
       <style>{`
         /* ── KPI grid ── 2 cards per line on mobile, 4 on desktop ── */

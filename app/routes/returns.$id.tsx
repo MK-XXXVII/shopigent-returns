@@ -44,12 +44,13 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   catch { stale = true; }
   const row = await prisma.returnRequest.findFirst({ where, select: {
     id: true, orderName: true, orderId: true, reason: true, notes: true, createdAt: true, customerName: true, customerEmail: true,
-    status: true, items: true, operation: true, refundCurrency: true, refundAmount: true, policyReview: true, aiDecision: true,
+    status: true, items: true, exchange: true, operation: true, refundCurrency: true, refundAmount: true, policyReview: true, aiDecision: true,
     fraudSignals: { select: { id: true, score: true, signal: true } },
     decisionLogs: { orderBy: { createdAt: "desc" }, select: { id: true, actor: true, action: true, createdAt: true } },
   } });
   if (!row) throw new Response("Not found", { status: 404 });
-  const { aiDecision, policyReview, ...record } = row;
+  const { aiDecision, policyReview, exchange, ...fields } = row;
+  const record = { ...fields, exchangeRequested: !!exchange };
   const proposal = agentSuggestion.safeParse(aiDecision);
   const orderNumber = row.orderId.split("/").at(-1);
   const orderUrl = orderNumber && /^\d+$/.test(orderNumber) ? `https://admin.shopify.com/store/${shop.split(".")[0]}/orders/${orderNumber}` : null;
@@ -117,13 +118,16 @@ function ReturnReview() {
                   <Badge tone={STATUS_COLORS[r.status]}>{r.status}</Badge>
                 </InlineStack>
                 {stale && <Banner tone="warning">Shopify status could not be refreshed.</Banner>}
+                {r.exchangeRequested && <Banner title="Customer requested an exchange">
+                  <Button onClick={() => navigate(`/app/exchanges?case=${r.id}`)}>View requested replacement</Button>
+                </Banner>}
                 {payment ? <Banner title={payment} tone={r.operation === "failed_refund" ? "critical" : "warning"}>
                   <BlockStack gap="200">
                     <Text as="p">This check never issues a refund. If Shopify confirms payment, we update this return and notify the customer if an email is available.</Text>
                     <Text as="p">Do not issue another refund while this is unresolved.</Text>
                     <InlineStack><Button loading={busy} disabled={busy} onClick={() => submit("verify_refund")}>Check refund in Shopify</Button></InlineStack>
                   </BlockStack>
-                </Banner> : r.operation && r.operation !== "confirmed" && <Banner tone="warning">Action in progress or awaiting verification. Check Shopify before retrying.</Banner>}
+                </Banner> : !r.exchangeRequested && r.operation && r.operation !== "confirmed" && <Banner tone="warning">Action in progress or awaiting verification. Check Shopify before retrying.</Banner>}
                 {r.status === "REFUNDED" && r.refundCurrency && <Text as="p">Refunded: {r.refundCurrency} {String(r.refundAmount)}</Text>}
                 {orderUrl && <Button external url={orderUrl}>Manage shipping and return in Shopify</Button>}
                 {pending && <>
@@ -142,7 +146,7 @@ function ReturnReview() {
                 {!r.operation && !stale && (pending || payable) && <>
                   <InlineStack gap="200">
                     {pending ? <>
-                      <Button disabled={busy} onClick={() => submit("preview_approve")}>Review approval</Button>
+                      {!r.exchangeRequested && <Button disabled={busy} onClick={() => submit("preview_approve")}>Review approval</Button>}
                       <Button disabled={busy} tone="critical" onClick={() => submit("preview_deny")}>Review denial</Button>
                     </> : <Button disabled={busy} onClick={() => submit("preview_refund")}>Preview refund</Button>}
                   </InlineStack>

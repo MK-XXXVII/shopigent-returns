@@ -17,6 +17,7 @@ export async function reservePortalReturns(db: PrismaClient, identity: Identity,
   if (!orders.length || new Set(orderIds).size !== orders.length) throw new Error("Invalid order batch");
 
   const plan = await currentPlan(shop, adminToken);
+  if (orders.some(o => o.exchange) && (orders.length !== 1 || plan.tier === "free")) return "unavailable" as const;
   for (let attempt = 0; ; attempt++) {
     try {
       return await db.$transaction(async (tx) => {
@@ -57,7 +58,7 @@ export async function reservePortalReturns(db: PrismaClient, identity: Identity,
           const flags = risk.triggeredRules.map((rule) => rule.rule);
           const review = reviewPolicy(order, submitted, policies, flags.length > 0);
           const record = await tx.returnRequest.create({
-            data: { ...details, orderId, orderName, items, status: "PENDING", createdAt: submitted, policyReview: review,
+            data: { ...details, orderId, orderName, items, exchange: order.exchange, status: "PENDING", createdAt: submitted, policyReview: review,
               decisionLogs: { create: { action: "policy_review", actor: "policy", details: { recommendation: review.recommendation, flags } } },
               fraudSignals: { create: risk.triggeredRules.map(({ rule, score }) => ({ signal: rule, score })) },
             },

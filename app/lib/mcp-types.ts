@@ -42,7 +42,7 @@ export const RETURNS_TOOLS: McpTool[] = [
     name: "suggest_resolution",
     description: "Save a private recommendation for merchant review on an active Growth or Pro plan. No customer data in the reason. Never approves, pays or contacts the customer.",
     inputSchema: { type: "object", properties: {
-      returnId: { type: "string" }, recommendation: { type: "string", enum: ["approve", "review", "deny"] },
+      returnId: { type: "string" }, recommendation: { type: "string", enum: ["approve", "review", "deny", "exchange"] },
       reason: { type: "string", minLength: 1, maxLength: 500 },
     }, required: ["returnId", "recommendation", "reason"] },
   },

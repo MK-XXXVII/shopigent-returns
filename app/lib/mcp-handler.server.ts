@@ -1,5 +1,5 @@
 import prisma from "./db.server";
-import { ReturnStatus } from "@prisma/client";
+import { Prisma, ReturnStatus } from "@prisma/client";
 import { z } from "zod";
 import { readReview, agentSuggestion } from "./return-policy.server";
 import { isToolAllowed } from "./plans.server";
@@ -83,7 +83,8 @@ export async function handleMcpRequest(body: any, shop?: string) {
         if (!proposal.success) return jsonRpcError(id, -32602, "Invalid suggestion");
         const saved = await prisma.$transaction(async (tx) => {
           const change = await tx.returnRequest.updateMany({
-            where: { shop, id: args.returnId, status: "PENDING", operation: null, operationKey: null },
+            where: { shop, id: args.returnId, status: "PENDING", operation: null, operationKey: null,
+              ...(proposal.data.recommendation === "exchange" ? { exchange: { not: Prisma.AnyNull } } : {}) },
             data: { aiDecision: proposal.data, aiConfidence: null },
           });
           if (!change.count) return false;
@@ -94,12 +95,13 @@ export async function handleMcpRequest(body: any, shop?: string) {
         return saved ? jsonRpcToolResult(id, { advisoryOnly: true, saved }) : jsonRpcError(id, -32602, "Pending return not found");
       }
       const record = await prisma.returnRequest.findFirst({ where: { id: args.returnId, shop }, select: {
-        id: true, status: true, policyReview: true, fraudSignals: { select: { signal: true, score: true } },
+        id: true, status: true, exchange: true, policyReview: true, fraudSignals: { select: { signal: true, score: true } },
       } });
       if (!record) return jsonRpcError(id, -32602, "Return not found");
       if (toolName === "check_fraud") return jsonRpcToolResult(id, { returnId: record.id, signals: record.fraudSignals });
       const review = readReview(record.policyReview);
       const draft = record.status !== "PENDING" ? "Check the latest merchant decision." :
+        record.exchange ? "Customer requested an exchange. Review the selected variant, policy and current stock before approval." :
         review?.recommendation === "approve" && !record.fraudSignals.length
           ? "Consider approval without issuing a refund. Check the returned items before payment."
           : "Request merchant review. Check fulfillment, policy exceptions and any risk flags.";

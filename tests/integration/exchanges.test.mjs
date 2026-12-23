@@ -1,0 +1,320 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
+import { PrismaClient } from "@prisma/client";
+
+// Private Unix socket, one connection. Proves transaction semantics, not multi-client contention.
+const origin = "https://returns.example.invalid";
+const shop = "fixture.myshopify.com";
+const folder = mkdtempSync(join(tmpdir(), "returns-"));
+const db = new PGlite();
+const server = new PGLiteSocketServer({ db, path: join(folder, ".s.PGSQL.5432"), maxConnections: 1 });
+const prisma = new PrismaClient({
+  datasourceUrl: `postgresql://postgres@localhost:5432/postgres?host=${encodeURIComponent(folder)}&connection_limit=1&sslmode=disable`,
+});
+const other = "other.myshopify.com";
+const email = "buyer@example.invalid";
+const key = randomBytes(32).toString("hex");
+let handleMcpRequest;
+before(async () => {
+  const migrations = new URL("../../prisma/migrations/", import.meta.url);
+  for (const dir of readdirSync(migrations).filter((name) => /^\d+_/.test(name)).sort()) {
+    await db.exec(readFileSync(new URL(`${dir}/migration.sql`, migrations), "utf8"));
+  }
+  await server.start();
+  process.env.NODE_ENV = "test";
+  process.env.MAIL_RELAY_KEY = randomUUID();
+  process.env.MAIL_RELAY_URL = `${origin}/mail`;
+  process.env.SHOPIFY_API_SECRET = key;
+  process.env.SHOPIFY_API_KEY = randomBytes(16).toString("hex");
+  process.env.SHOPIFY_APP_URL = origin;
+  globalThis.__prisma = prisma;
+  globalThis.fetch = async () => { throw new Error("External calls disabled"); };
+  ({ handleMcpRequest } = await import("../../app/lib/mcp-handler.server.ts"));
+  process.env.CONFIRMATION_TOKEN_SECRET = randomBytes(32).toString("hex");
+  await setupShop();
+});
+
+after(async () => {
+  await prisma.$disconnect();
+  await server.stop();
+  await db.close();
+  rmSync(folder, { recursive: true, force: true });
+});
+
+
+let admin, action;
+const deliveries = [];
+const variant = "gid://shopify/ProductVariant/22";
+const original = "gid://shopify/ProductVariant/21";
+const orderId = "gid://shopify/Order/101";
+const fulfillmentLineItemId = "gid://shopify/FulfillmentLineItem/555";
+const lineId = "gid://shopify/LineItem/11";
+const money = (amount) => ({ presentmentMoney: { amount, currencyCode: "EUR" } });
+const page = (...nodes) => ({ nodes, pageInfo: { hasNextPage: false } });
+const image = "https://cdn.shopify.com/s/files/example.jpg";
+async function setupShop() {
+  process.env.SHOPIFY_PARTNER_ID = "123";
+  process.env.SHOPIFY_PARTNER_ACCESS_TOKEN = randomUUID();
+  process.env.SHOPIFY_GROWTH_HANDLE = "growth-v2";
+  await prisma.session.create({ data: { shop, state: "fixture", accessToken: key } });
+  await prisma.shop.create({ data: { shop, id: shop } });
+  ({ action } = await import("../../app/routes/return.tsx"));
+  admin = await import("../../app/routes/app.exchanges.tsx");
+}
+async function post(email, fields, cookie = "") {
+  const body = new URLSearchParams({ shop, email, ...fields });
+  const request = new Request(`${origin}/return?shop=${shop}`, { method: "POST", body, headers: { origin, cookie } });
+  const response = await action({ request });
+  assert.match(response.headers.get("cache-control"), /no-store/);
+  return response;
+}
+
+const send = (email) => post(email, { _action: "request_otp" });
+async function issue(email) {
+  const response = await send(email);
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  const code = deliveries.at(-1);
+  assert.ok(/^\d{6}$/.test(code));
+  assert.deepEqual(Object.keys(body).sort(), ["challengeId", "email", "otpSent"]);
+  const row = await prisma.portalChallenge.findUniqueOrThrow({ where: { id: body.challengeId } });
+  assert.ok(row.delivered && row.codeHash?.length === 64 && row.contactHash.length === 64);
+  assert.ok(!JSON.stringify(row).includes(email));
+  return { _action: "verify_otp", challengeId: row.id, code };
+}
+const selection = { _action: "submit_return", reason: "other", selectedItemIds: "101:11", "returnQty:101:11": "1" };
+
+function fixture(t) {
+  const target = { id: variant, title: "Blue / M", price: "7.25", availableForSale: true, sellableOnlineQuantity: 2,
+    inventoryItem: { tracked: true }, media: { nodes: [{ preview: { image: { url: image } } }] } };
+  const line = { id: lineId, title: "Shirt", variant: { id: original, title: "Blue / S", product: {
+    status: "ACTIVE", title: "Shirt", onlineStoreUrl: "https://example.invalid/shirt", variants: page(target,
+      { ...target, id: original }, { ...target, id: variant + "1", price: "8.00" }, { ...target, id: variant + "2", sellableOnlineQuantity: 0 }) } },
+    isGiftCard: false, sellingPlan: null, discountedUnitPriceAfterAllDiscountsSet: money("7.25") };
+  const order = { id: orderId, currencyCode: "EUR", presentmentCurrencyCode: "EUR", displayFinancialStatus: "PAID",
+    cancelledAt: null, totalOutstandingSet: money("0"), lineItems: page(line) };
+  const source = { id: fulfillmentLineItemId, lineItem: { id: lineId } };
+  const returnableFulfillments = page({ returnableFulfillmentLineItems: page({ quantity: 1, fulfillmentLineItem: source }) });
+  const unit = { quantity: 1, subtotalSet: money("7.25"), totalTaxSet: money("1.26") };
+  const quote = { returnShippingFee: null, returnLineItems: [{ ...unit, restockingFee: null, fulfillmentLineItem: source }],
+    exchangeLineItems: [{ ...unit, variant: { id: variant } }] };
+  const identity = { id: "gid://shopify/Shop/42", myshopifyDomain: shop };
+  const state = { target, order, quote, source, writes: [], reads: [], paid: true, contact: email };
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    if (url === process.env.MAIL_RELAY_URL) {
+      deliveries.push(JSON.parse(opts.body).text.match(/\b\d{6}\b/)?.[0]);
+      return Response.json({});
+    }
+    if (new URL(url).host === "partners.shopify.com") return Response.json({ data: { activeSubscription: state.paid ? {
+      shop: identity, billingPeriod: "EVERY_30_DAYS", cancelAtEndOfCycle: false, trialEndsAt: null, pendingUpdate: null,
+      currentBillingCycle: { startTime: new Date(Date.now() - 60000).toISOString(), endTime: new Date(Date.now() + 86400000).toISOString() },
+      items: [{ handle: "growth-v2", price: { active: true, __typename: "FlatRatePrice", currency: "USD", amount: "29.00" } }],
+    } : null } });
+    if (new URL(url).host !== shop) throw new Error("Wrong shop");
+    if (url.includes("orders.json")) return Response.json({ orders: [{ id: 101, email: state.contact, name: "#101", currency: "EUR", fulfillment_status: "fulfilled",
+      line_items: [{ id: 11, title: "Shirt", quantity: 2, variant_id: 21, price: "7.25" }] }] });
+    const { query, variables } = JSON.parse(opts.body);
+    if (query.includes("mutation")) {
+      state.writes.push({ query, variables });
+      if (!state.created) throw new Error("No receipt");
+      return Response.json({ data: { returnCreate: state.created } });
+    }
+    state.reads.push(query);
+    if (query.includes("BillingIdentity")) return Response.json({ data: { shop: identity, currentAppInstallation: { app: { id: "gid://shopify/App/22" } } } });
+    if (query.includes("returnCalculate")) return Response.json({ data: { returnCalculate: quote } });
+    if (query.includes("ExchangeReceipt")) return Response.json({ data: { return: state.receipt } });
+    return Response.json({ data: { order, returnableFulfillments, productVariant: line.variant } });
+  });
+  return state;
+}
+const options = { ...selection, _action: "exchange_options" };
+const submit = { ...selection, exchangeVariant: variant };
+async function login() {
+  const ok = await post(email, await issue(email));
+  assert.equal((await ok.json()).canExchange, true);
+  return ok.headers.get("set-cookie").split(";")[0];
+}
+
+test("only the verified owner on a paid plan can request an available alternative; one case, no financial write", async t => {
+  const state = fixture(t);
+  assert.equal((await post(email, options)).status, 401);
+  const cookie = await login();
+  state.contact = "someone@example.invalid";
+  assert.equal((await post(email, options, cookie)).status, 400);
+  state.contact = email;
+  state.paid = false;
+  assert.ok(!(await post(email, submit, cookie)).ok);
+  state.paid = true;
+  const view = await (await post(email, options, cookie)).json();
+  assert.deepEqual(view.choices.map(x => [x.title, x.image, x.price]), [["Blue / M", image, "7.25"]]);
+  for (const fields of [{ exchangeVariant: original }, { exchangeVariant: variant + "1" }, { "returnQty:101:11": "2" }]) {
+    assert.ok(!(await post(email, { ...submit, ...fields }, cookie)).ok);
+  }
+  state.target.sellableOnlineQuantity = 0;
+  const unavailable = await post(email, submit, cookie);
+  assert.ok(!unavailable.ok);
+  assert.equal((await unavailable.json()).retryOrders, true);
+  state.target.sellableOnlineQuantity = 1;
+  state.quote.exchangeLineItems[0].totalTaxSet = money("1.27");
+  assert.ok(!(await post(email, submit, cookie)).ok);
+  state.quote.exchangeLineItems[0].totalTaxSet = money("1.26");
+  assert.equal(await prisma.portalUsage.count(), 0);
+  const result = await post(email, submit, cookie);
+  assert.equal(result.status, 200);
+  assert.match((await result.json()).message, /exchange/i);
+  assert.equal((await post(email, submit, cookie)).status, 401);
+  const row = await prisma.returnRequest.findFirstOrThrow({ where: { shop } });
+  assert.equal(row.status, "PENDING");
+  assert.equal(row.exchange.variantId, variant);
+  assert.equal(await prisma.portalUsage.count(), 1);
+  assert.equal(state.writes.length, 0);
+});
+
+const nativeId = "gid://shopify/Return/20";
+function receipt(state, closed = false) {
+  const processedQuantity = closed ? 1 : 0;
+  return { id: nativeId, status: closed ? "CLOSED" : "OPEN", order: { ...state.order, displayFulfillmentStatus: "FULFILLED", totalRefundedSet: money("0") },
+    returnLineItems: page({ quantity: 1, processedQuantity, refundedQuantity: 0, fulfillmentLineItem: state.source }),
+    exchangeLineItems: page({ variantId: variant, quantity: 1, processedQuantity, lineItems: closed ? [{
+      currentQuantity: 1, unfulfilledQuantity: 0, variant: { id: variant }, discountedUnitPriceAfterAllDiscountsSet: money("7.25"),
+    }] : [] }), refunds: page(), transactions: page(), returnShippingFees: [] };
+}
+async function pending(t) {
+  const state = fixture(t);
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop, accessToken: key } }));
+  const record = { shop, orderId: "101", orderName: "#101", items: [{ id: "11", variantId: original, title: "Shirt", price: "7.25", quantity: 1 }],
+    exchange: { orderId, fulfillmentLineItemId, lineId, currency: "EUR", variantId: variant, original, product: "Shirt", title: "Blue / M",
+      from: "Blue / S", price: "7.25", tax: "1.26", image }, labels: [{ type: "manual" }] };
+  const row = await prisma.returnRequest.create({ data: record });
+  const send = async (intent, fields = {}) => {
+    const response = await admin.action({ request: new Request(origin, { method: "POST", body: new URLSearchParams({ returnId: row.id, intent, ...fields }) }) });
+    return { statusCode: response.status, ...await response.json() };
+  };
+  const load = async () => (await admin.loader({ request: new Request(origin) })).json();
+  const reload = () => prisma.returnRequest.findUniqueOrThrow({ where: { id: row.id }, include: { decisionLogs: true } });
+  return { state, row, send, load, reload };
+}
+
+test("merchant confirms the customer's exact request once; only closed, processed and fulfilled evidence counts", async t => {
+  const { state, row, send, load, reload } = await pending(t);
+  const foreign = await prisma.returnRequest.create({ data: { shop: other, orderId: "101", exchange: row.exchange } });
+  assert.equal((await send("preview", { returnId: foreign.id })).statusCode, 404);
+  const { decide } = await import("../../app/lib/return-actions.server.ts");
+  assert.ok((await decide(prisma, row, key, "approve")).error);
+  assert.ok((await decide(prisma, row, key, "deny")).token);
+  assert.ok((await send("exchange", { variantId: variant, quantity: "1" })).error);
+  const { token } = await send("preview");
+  assert.ok(token);
+  assert.ok((await send("confirm", { token, variantId: original })).error);
+  assert.ok((await send("confirm", { token: "wrong" })).error);
+  state.target.sellableOnlineQuantity = 0;
+  assert.ok((await send("confirm", { token })).error);
+  state.target.sellableOnlineQuantity = 1;
+  state.quote.returnLineItems[0].subtotalSet = money("6.25");
+  assert.ok((await send("confirm", { token })).error);
+  state.quote.returnLineItems[0].subtotalSet = money("7.25");
+  assert.equal(state.writes.length, 0);
+  state.paid = false; // An existing request remains actionable after downgrade.
+  state.created = { return: receipt(state), userErrors: [] };
+  const results = await Promise.all([send("confirm", { token }), send("confirm", { token })]);
+  assert.equal(results.filter(x => x.ok).length, 1);
+  assert.ok((await send("confirm", { token })).error);
+  assert.equal(state.writes.length, 1);
+  const write = state.writes[0];
+  assert.match(write.query, /returnCreate/);
+  assert.doesNotMatch(write.query, /refundCreate|draftOrder|returnProcess/);
+  assert.deepEqual(write.variables.input.exchangeLineItems, [{ variantId: variant, quantity: 1 }]);
+  assert.equal(write.variables.input.returnLineItems[0].fulfillmentLineItemId, fulfillmentLineItemId);
+  const saved = await reload();
+  assert.equal(saved.shopifyReturnId, nativeId);
+  assert.equal(saved.status, "EXCHANGE");
+  assert.deepEqual(saved.labels, row.labels);
+  const dashboard = await load();
+  assert.doesNotMatch(JSON.stringify(dashboard), /operationKey|customerEmail|gid:\/\/shopify|draftOrderId/);
+  assert.ok(!JSON.stringify(dashboard).includes(foreign.id));
+  assert.deepEqual(dashboard.retained, []);
+  state.receipt = receipt(state, true);
+  state.receipt.exchangeLineItems.nodes[0].processedQuantity = 0;
+  await send("verify");
+  assert.equal((await reload()).exchangedValue, null);
+  state.receipt = receipt(state, true);
+  assert.ok((await send("verify")).ok);
+  assert.equal((await reload()).status, "CLOSED");
+  assert.deepEqual((await load()).retained, [{ currency: "EUR", value: "7.25", count: 1 }]);
+  await send("verify");
+  assert.equal((await load()).retained[0].count, 1);
+  state.receipt.order.totalRefundedSet = money("7.25");
+  await send("verify");
+  assert.deepEqual((await load()).retained, []);
+  assert.equal(state.writes.length, 1);
+});
+
+test("an ambiguous creation stays locked without a retry or counted value", async t => {
+  const { state, send, reload } = await pending(t);
+  const { token } = await send("preview");
+  assert.ok(token);
+  assert.ok((await send("confirm", { token })).error);
+  assert.ok((await send("confirm", { token })).error);
+  assert.equal((await reload()).operation, "review_exchange");
+  assert.equal((await reload()).exchangedValue, null);
+  assert.equal(state.writes.length, 1);
+});
+
+test("a definitive rejection invalidates the old preview; cancellation is not retained revenue", async t => {
+  const { state, send, reload } = await pending(t);
+  state.created = { return: null, userErrors: [{ message: "unavailable" }] };
+  const { token } = await send("preview");
+  assert.ok(token);
+  assert.ok((await send("confirm", { token })).error);
+  assert.equal((await reload()).operation, null);
+  assert.ok((await send("confirm", { token })).error);
+  assert.equal(state.writes.length, 1);
+  state.created = { return: receipt(state), userErrors: [] };
+  assert.ok((await send("confirm", { token: (await send("preview")).token })).ok);
+  state.receipt = { ...receipt(state), status: "CANCELED" };
+  assert.ok((await send("verify")).ok);
+  assert.equal((await reload()).operation, "exchange_cancelled");
+  assert.equal((await reload()).exchangedValue, null);
+});
+
+test("a connected resolution agent can propose the requested exchange without executing it", async t => {
+  const { state, row, reload } = await pending(t);
+  const propose = (name, args) => handleMcpRequest({ id: 1, method: "tools/call", params: { name, arguments: args } }, shop);
+  const result = await propose("suggest_resolution", { returnId: row.id, recommendation: "exchange", reason: "Check the requested size before approval." });
+  assert.ok(result.result);
+  assert.equal((await reload()).aiDecision.recommendation, "exchange");
+  assert.equal((await reload()).status, "PENDING");
+  assert.equal((await propose("exchange_return", { returnId: row.id })).error.code, -32601);
+  assert.equal(state.writes.length, 0);
+});
+
+test("return details route to the requested choice, while a changed variant cannot be substituted", async t => {
+  const { row, state, send } = await pending(t);
+  const { loader } = await import("../../app/routes/returns.$id.tsx");
+  const view = await (await loader({ params: { id: row.id }, request: new Request(origin) })).json();
+  assert.equal(view.record.exchangeRequested, true);
+  assert.ok(!JSON.stringify(view).includes(variant));
+  state.target.title = "Unexpected replacement";
+  assert.ok((await send("preview")).error);
+  assert.equal(state.writes.length, 0);
+});
+
+test("an inconsistent creation receipt cannot open an exchange, and legacy draft operations are gone", async t => {
+  const { state, send, reload } = await pending(t);
+  const receiptData = receipt(state);
+  receiptData.exchangeLineItems.nodes[0].variantId = original;
+  state.created = { return: receiptData, userErrors: [] };
+  const { token } = await send("preview");
+  assert.ok((await send("confirm", { token })).error);
+  assert.equal((await reload()).operation, "review_exchange");
+  assert.equal((await reload()).shopifyReturnId, null);
+  assert.equal(state.writes.length, 1);
+  assert.ok(!("createDraftOrder" in await import("../../app/lib/shopify-admin.server.ts")));
+});
