@@ -98,13 +98,14 @@ async function handlePortal(request: Request) {
     try {
       const orderResult = await getOrdersByEmail(shop, session.accessToken, email);
       const allOrders = portalOrders(orderResult.orders, email, true);
-      const [orders, plan] = await Promise.all([
+      const [orders, plan, preferences] = await Promise.all([
         displayOrders(allOrders, shop, session.accessToken), currentPlan(shop, session.accessToken),
+        prisma.shop.findUnique({ where: { shop }, select: { exchangeRequests: true } }),
       ]);
 
       return json({
         verified: true,
-        canExchange: plan.tier !== "free",
+        canExchange: plan.tier !== "free" && preferences?.exchangeRequests !== false,
         email,
         orders,
         message: `Found ${allOrders.length} order(s). Select the items you want to return.`,
@@ -136,6 +137,8 @@ async function handlePortal(request: Request) {
       const [order] = resolved;
       if (resolved.length !== 1 || !order.fulfilled || order.items.length !== 1 || order.items[0].quantity !== 1 ||
         (!browsing && (variants.length !== 1 || typeof variants[0] !== "string"))) return unavailable();
+      const preferences = await prisma.shop.findUnique({ where: { shop }, select: { exchangeRequests: true } });
+      if (preferences?.exchangeRequests === false) return unavailable();
       if (browsing && (await currentPlan(shop, session.accessToken)).tier === "free") return unavailable();
       const options = await exchangeOptions(shop, session.accessToken, order.orderId, order.items, order.currency).catch(() => null);
       if (!options?.choices.length) return unavailable();

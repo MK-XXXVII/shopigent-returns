@@ -15,6 +15,7 @@ import {
   Card,
 } from "@shopify/polaris";
 import { useState, useEffect, type ComponentProps } from "react";
+import { SetupLink } from "../components/SetupLink";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
 import { PolicyAgent } from "../components/PolicyAgent";
@@ -215,6 +216,7 @@ export default function PoliciesPage() {
       `}</style>
       <Layout>
         <Layout.Section>
+          <SetupLink />
           <BlockStack gap="400">
           <PolicyAgent />
           <Text as="h2" variant="headingMd">Policies in evaluation order</Text>

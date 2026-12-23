@@ -1,4 +1,4 @@
-import { json, type LoaderFunctionArgs } from "@remix-run/node";
+import { json, type ActionFunctionArgs, type LoaderFunctionArgs } from "@remix-run/node";
 import { useLoaderData } from "@remix-run/react";
 import { Page } from "@shopify/polaris";
 import { TitleBar } from "@shopify/app-bridge-react";
@@ -9,6 +9,12 @@ import prisma from "../lib/db.server";
 import { dashboard } from "../lib/dashboard.server";
 import { recordReinstall } from "../lib/privacy.server";
 import { ensureReturnsWebhook } from "../lib/returns-webhook.server";
+import { updateSetup } from "../lib/onboarding.server";
+
+export const action = async ({ request }: ActionFunctionArgs) => {
+  const { session } = await shopify.authenticate.admin(request);
+  return updateSetup(prisma, session.shop, request, session.accessToken);
+};
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await shopify.authenticate.admin(request);

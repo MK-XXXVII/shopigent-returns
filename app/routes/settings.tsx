@@ -5,6 +5,7 @@ import {
 } from "@shopify/polaris";
 import * as crypto from "node:crypto";
 import { useState } from "react";
+import { SetupLink } from "../components/SetupLink";
 import shopify from "../shopify.server";
 import { PortalBranding } from "../components/PortalBranding";
 import { themeFor } from "../lib/portal-branding";
@@ -170,6 +171,7 @@ export default function SettingsPage() {
     <Page title="Settings">
       <Layout>
         <Layout.Section>
+          <SetupLink />
           {saved && <Banner tone="success"><Text variant="bodyMd" as="p">Label provider settings saved!</Text></Banner>}
 
           <Card>

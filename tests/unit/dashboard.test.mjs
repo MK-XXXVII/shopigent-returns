@@ -5,7 +5,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { AppProvider } from "@shopify/polaris";
 
+const setup = { revision: 0, step: 0, paused: false, exchanges: true, mail: true, branded: false,
+  active: 0, inactive: 0, rulesReady: false, tested: false, contact: false };
 const empty = {
+  setup,
   tier: "free", unverified: false, activePolicies: 0, nextCase: null, recentReturns: [], retained: [], trend: [],
   stats: { totalReturns: 0, pendingReturns: 0, approvedToday: 0, totalRefunded: "—", openExchanges: 0, exchangeChecks: 0 },
   queue: { total: 0, rows: [], page: 1, pages: 1 }, usage: { used: 0, remaining: 10, warning: false },
@@ -48,7 +51,7 @@ test("payment holds, plan warning and actual next case precede tools and retaine
 test("same-page previews avoid a second dashboard read; writes and shop changes revalidate", async () => {
   const { revalidateDashboard } = await import("../../app/components/CommandCenter.tsx");
   const url = new URL("https://example.test/?shop=shop-a");
-  for (const action of ["preview_resolution", "agent_preview", "prevention", "agent_save", "other"]) {
+  for (const action of ["preview_resolution", "agent_preview", "prevention", "setup_sample", "agent_save", "other"]) {
     const formData = new FormData();
     formData.set("_action", action);
     const args = { formMethod: "POST", formData, currentUrl: url, nextUrl: url, defaultShouldRevalidate: true };
@@ -69,4 +72,22 @@ test("a plan verification failure hides tools, and a pending lock never offers a
   const growth = await render({ ...data, nextCase, tier: "growth" });
   assert.match(growth, /Suggest next step/);
   assert.doesNotMatch(growth, /Simulate policy|Analyse requests/);
+});
+
+test("onboarding offers a manual path, explains limits and never claims delivery or publishing", async () => {
+  const step = (step, overrides = {}) => render({ ...empty, setup: { ...setup, revision: 2, step, ...overrides } });
+  assert.match(await step(0), /Step 1 of 7/);
+  assert.match(await step(1), /Enable manual policy/);
+  assert.doesNotMatch(await step(1, { inactive: 1 }), /Enable manual policy/);
+  assert.match(await step(2), /Growth or Pro/);
+  assert.match(await step(3), /Customize portal/);
+  assert.match(await step(4), /Delivery is not verified/);
+  assert.match(await step(5, { paused: true }), /Resume setup/);
+  assert.match(await step(5), /Run sample returns/);
+  assert.match(await step(6, { active: 1, rulesReady: true }), /1 active policy checked/);
+  const blocked = await step(6, { mail: false });
+  assert.match(blocked, /Email configuration missing/);
+  assert.doesNotMatch(blocked, /Ready to publish/);
+  assert.match(await step(7, { tested: true, rulesReady: true }), /Setup guide complete/);
+  assert.match(await step(7), /Recheck setup/);
 });

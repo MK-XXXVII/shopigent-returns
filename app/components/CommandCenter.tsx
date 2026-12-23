@@ -11,7 +11,7 @@ import { PreventionAgent } from "./PreventionAgent";
 export const revalidateDashboard: ShouldRevalidateFunction = ({ formMethod, formData, currentUrl, nextUrl, defaultShouldRevalidate }) => {
   const intent = formData?.get("_action");
   if (currentUrl.href === nextUrl.href && formMethod?.toUpperCase() === "POST" && typeof intent === "string" &&
-    ["preview_resolution", "agent_preview", "prevention"].includes(intent)) return false;
+    ["preview_resolution", "agent_preview", "prevention", "setup_sample"].includes(intent)) return false;
   return defaultShouldRevalidate;
 };
 

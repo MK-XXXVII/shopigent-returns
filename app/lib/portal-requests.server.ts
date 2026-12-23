@@ -33,8 +33,9 @@ export async function reservePortalReturns(db: PrismaClient, identity: Identity,
 
         const submitted = new Date();
         if (+submitted >= Date.parse(plan.end)) throw new Error("Period changed");
-        const merchant = await tx.shop.findUnique({ where: { shop }, select: { config: true, uninstalledAt: true } });
+        const merchant = await tx.shop.findUnique({ where: { shop }, select: { config: true, uninstalledAt: true, exchangeRequests: true } });
         if (merchant?.uninstalledAt) return "expired" as const;
+        if (orders[0].exchange && merchant?.exchangeRequests === false) return "unavailable" as const;
         const { remaining } = await usageFor(tx, shop, plan);
         if (remaining !== null && orders.length > remaining) return "limit" as const;
 

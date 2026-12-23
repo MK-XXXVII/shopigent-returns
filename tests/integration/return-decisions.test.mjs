@@ -1146,3 +1146,119 @@ test("portal branding assistant uses active rules only, never publishes, and cat
   assert.match(incomplete.evidence, /incomplete/);
   assert.doesNotMatch(incomplete.instructions, /days|fee/);
 });
+
+async function onboarding(t) {
+  const tenant = `setup-${randomUUID()}.myshopify.com`;
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop: tenant, accessToken: key } }));
+  const fixture = partnerFixture(t, tenant);
+  const route = await import("../../app/routes/_index.tsx");
+  const url = `${origin}/?index&shop=${other}`;
+  const load = async () => (await route.loader({ request: new Request(url) })).json();
+  const send = async (intent, revision, fields = {}, edit = () => {}) => {
+    const body = new URLSearchParams({ _action: `setup_${intent}`, revision: String(revision), ...fields });
+    edit(body);
+    const reply = await route.action({ request: new Request(url, { method: "POST", body }) });
+    assert.match(reply.headers.get("Cache-Control"), /no-store/);
+    return reply;
+  };
+  return { tenant, load, send, fixture };
+}
+
+test("onboarding resumes the authenticated store, rejects stale, skipped and cross-shop writes", async t => {
+  const { tenant, load, send } = await onboarding(t);
+  const first = (await load()).setup;
+  assert.equal(first.step, 0);
+  assert.equal(first.revision, 0);
+  assert.equal(first.mail, true);
+  assert.equal(first.exchanges, true);
+  assert.equal((await send("next", 0, { shop: other })).status, 400);
+  assert.equal((await send("next", 0, { step: "6" })).status, 400);
+  assert.equal((await send("next", 0, {}, b => b.append("revision", "0"))).status, 400);
+  assert.equal((await send("next", 0)).status, 200);
+  assert.equal((await send("pause", 0)).status, 409);
+  assert.equal((await send("next", 1)).status, 409);
+  assert.equal((await send("pause", 1)).status, 200);
+  const saved = (await load()).setup;
+  assert.equal(saved.paused, true);
+  assert.equal(saved.step, 1);
+  assert.equal((await send("resume", 2)).status, 200);
+  assert.equal((await send("back", 3)).status, 200);
+  assert.equal((await load()).setup.step, 0);
+  await prisma.shop.update({ where: { shop: tenant }, data: { uninstalledAt: new Date() } });
+  assert.equal((await send("next", 4)).status, 409);
+});
+
+const starter = { days: "30", amount: "75.50" };
+test("onboarding adds a single manual rule and respects exchange opt-out without consuming a request", async t => {
+  const { tenant, load, send } = await onboarding(t);
+  assert.equal((await send("create", 0, starter)).status, 409);
+  await send("next", 0);
+  for (const invalid of [{ days: "0" }, { amount: "0.00" }, { days: "1.5" }, { amount: "1e5" }, { autoApprove: "true" }])
+    assert.equal((await send("create", 1, { ...starter, ...invalid })).status, 400);
+  assert.equal((await send("create", 1, starter)).status, 200);
+  assert.equal((await load()).setup.step, 2);
+  const rule = await prisma.policy.findFirstOrThrow({ where: { shop: tenant } });
+  assert.equal(rule.isActive, true);
+  assert.equal(rule.conditions.find(c => c.field === "autoApprove").value, false);
+  assert.equal(rule.conditions.find(c => c.field === "maxAmount").value, 75.5);
+  await send("back", 2);
+  assert.equal((await send("create", 3, starter)).status, 409);
+  await send("next", 3);
+  assert.equal((await send("preferences", 4, { exchanges: "off" })).status, 200);
+  assert.equal((await load()).setup.exchanges, false);
+  const contactHash = randomUUID(), tokenHash = randomUUID();
+  await prisma.portalSession.create({ data: { shop: tenant, contactHash, tokenHash, expiresAt: new Date(Date.now() + 60000) } });
+  const order = { orderId: "103", orderName: "#103", items: [item], orderedAt: new Date().toISOString(), fulfilled: true, currency: "EUR" };
+  const identity = { shop: tenant, email, contactHash, tokenHash };
+  assert.equal(await reservePortalReturns(prisma, identity, "wrong_size", [{ ...order, exchange: { variantId: "different" } }], key), "unavailable");
+  assert.equal(await prisma.portalUsage.count({ where: { shop: tenant } }), 0);
+  assert.equal((await reservePortalReturns(prisma, identity, "wrong_size", [order], key)).length, 1);
+});
+
+test("onboarding dry run uses real ordered policy logic with no customer, quota, network or order writes", async t => {
+  const { tenant, load, send, fixture } = await onboarding(t);
+  await send("next", 0);
+  await send("create", 1, starter);
+  await send("preferences", 2, { exchanges: "on" });
+  await send("next", 3);
+  await send("next", 4);
+  const preview = async () => (await send("sample", 5)).json();
+  const before = await prisma.shop.findUnique({ where: { shop: tenant } });
+  const calls = fixture.calls.length;
+  const sample = await preview();
+  assert.equal(sample.rows[0].recommendation, "review");
+  assert.equal(sample.rows[0].matched, true);
+  assert.doesNotMatch(sample.rows[0].explanation, /EUR|USD/);
+  assert.equal(sample.rows[1].matched, false);
+  assert.equal((await send("sample", 5, { email })).status, 400);
+  assert.equal((await send("next", 5)).status, 409);
+  assert.equal(fixture.calls.length, calls);
+  assert.deepEqual(await prisma.shop.findUnique({ where: { shop: tenant } }), before);
+  for (const model of [prisma.portalUsage, prisma.returnRequest, prisma.portalSession]) assert.equal(await model.count({ where: { shop: tenant } }), 0);
+  const change = () => prisma.policy.create({ data: { shop: tenant, name: "Private policy", priority: -1, conditions: [
+    { field: "maxDays", operator: "lte", value: 90 }, { field: "maxAmount", operator: "lte", value: 500 },
+    { field: "autoApprove", operator: "eq", value: true }] } });
+  await change();
+  assert.equal((await send("review", 5, { stamp: sample.stamp })).status, 409);
+  const fresh = await preview();
+  assert.equal(fresh.rows[0].recommendation, "approve");
+  assert.doesNotMatch(JSON.stringify(fresh), /Private policy|myshopify|@/);
+  assert.equal((await send("review", 5, { stamp: fresh.stamp })).status, 200);
+  await change();
+  assert.equal((await load()).setup.tested, false);
+  assert.equal((await send("finish", 6)).status, 409);
+  assert.equal((await send("back", 6)).status, 200);
+  const again = await (await send("sample", 7)).json();
+  assert.equal((await send("review", 7, { stamp: again.stamp })).status, 200);
+  fixture.errors = [{ message: "unavailable" }];
+  assert.equal((await send("finish", 8)).status, 409);
+  fixture.errors = [];
+  const usage = await prisma.portalUsage.create({ data: { shop: tenant, units: 100, submittedAt: new Date() } });
+  assert.equal((await send("finish", 8)).status, 409);
+  await prisma.portalUsage.delete({ where: { id: usage.id } });
+  assert.equal((await send("finish", 8)).status, 200);
+  assert.equal((await load()).setup.step, 7);
+  assert.equal((await send("restart", 9)).status, 200);
+  assert.equal((await load()).setup.active, 3);
+});
