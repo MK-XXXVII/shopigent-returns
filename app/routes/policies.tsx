@@ -17,6 +17,8 @@ import {
 import { useState, useEffect, type ComponentProps } from "react";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
+import { PolicyAgent } from "../components/PolicyAgent";
+import { policyAgent, toggleDraft } from "../lib/agents/policy.server";
 
 // Controlled TextField wrapper that syncs value/onChange with hidden inputs
 function FormField({
@@ -51,7 +53,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await shopify.authenticate.admin(request);
   const policies = await prisma.policy.findMany({
     where: { shop: session.shop },
-    orderBy: [{ priority: "asc" }, { createdAt: "desc" }],
+    orderBy: [{ priority: "asc" }, { id: "asc" }],
   });
   return json({ policies });
 };
@@ -61,6 +63,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const formData = await request.formData();
   const _action = formData.get("_action");
 
+  if (_action === "agent_preview" || _action === "agent_save") {
+    return policyAgent(prisma, session.shop, session.accessToken, formData);
+  }
   if (_action === "create" || _action === "update") {
     const id = formData.get("id") as string;
     const name = formData.get("name") as string;
@@ -86,15 +91,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         data: { shop: session.shop, name, description, priority, isActive, conditions },
       });
     } else if (id) {
-      await prisma.policy.update({
-        where: { id, shop: session.shop },
-        data: { name, description, priority, isActive, conditions },
+      const changed = await prisma.policy.updateMany({
+        where: { id, shop: session.shop, ...(id.startsWith("pa-") && { isActive: false }) },
+        data: { name, description, priority, conditions },
       });
+      if (!changed.count) return json({ ok: false, error: "Refresh the list and disable this policy before editing." }, { status: 409 });
     }
   } else if (_action === "delete") {
     await prisma.policy.delete({ where: { shop: session.shop, id: formData.get("id") as string } });
   } else if (_action === "toggle") {
     const id = formData.get("id") as string;
+    if (typeof id === "string" && id.startsWith("pa-")) return toggleDraft(prisma, session.shop, session.accessToken, id, formData);
     const policy = await prisma.policy.findUnique({ where: { id, shop: session.shop } });
     if (policy) {
       await prisma.policy.update({ where: { id, shop: session.shop }, data: { isActive: !policy.isActive } });
@@ -135,6 +142,8 @@ export default function PoliciesPage() {
   const [active, setActive] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [f, setF] = useState(emptyForm());
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const busy = fetcher.state !== "idle";
 
   const isNew = !editingId;
 
@@ -183,8 +192,6 @@ export default function PoliciesPage() {
     return { bg: "#64748B", label: "#fff" };              // gray
   };
 
-  // Two proposals for a premium, user-friendly policy card. Returning both
-  // styled variants here so the merchant can pick the one they prefer.
   return (
     <Page title="Return Policies"
       primaryAction={{ content: "Add Policy", onAction: openNew }}
@@ -208,12 +215,17 @@ export default function PoliciesPage() {
       `}</style>
       <Layout>
         <Layout.Section>
+          <BlockStack gap="400">
+          <PolicyAgent />
+          <Text as="h2" variant="headingMd">Policies in evaluation order</Text>
+          {!active && fetcher.data && "error" in fetcher.data && typeof fetcher.data.error === "string" && <Banner tone="warning">{fetcher.data.error}</Banner>}
           {policies.length === 0 ? (
             <Banner tone="info">
               <p>No policies yet. Create your first return policy to guide your return decisions.</p>
             </Banner>
           ) : (
             policies.map((p: PolicyData, idx: number) => {
+              const draft = p.id.startsWith("pa-");
               const c = p.conditions;
               const autoApprove = getCond(c, "autoApprove")?.value;
               const fee = getCond(c, "restockingFee")?.value ?? 0;
@@ -245,16 +257,27 @@ export default function PoliciesPage() {
                         </InlineStack>
 
                         <InlineStack gap="200" blockAlign="center">
-                          {/* On/Off toggle */}
-                          <label className="policy-toggle" title={p.isActive ? "Active" : "Disabled"}>
+                          {draft ? <>
+                            <Badge tone={p.isActive ? "success" : undefined}>{p.isActive ? "Enabled" : "Inactive draft"}</Badge>
+                            {confirmId === p.id && !p.isActive ? <>
+                              <Button disabled={busy} onClick={() => setConfirmId(null)}>Cancel</Button>
+                              <Button variant="primary" disabled={busy} onClick={() => {
+                                setConfirmId(null);
+                                fetcher.submit({ _action: "toggle", id: p.id, enable: "true", revision: p.updatedAt }, { method: "post" });
+                              }}>Confirm for future returns</Button>
+                            </> : <Button disabled={busy} onClick={() => {
+                              if (!p.isActive) return setConfirmId(p.id);
+                              fetcher.submit({ _action: "toggle", id: p.id, enable: "false", revision: p.updatedAt }, { method: "post" });
+                            }}>{p.isActive ? "Disable" : "Enable"}</Button>}
+                          </> : <label className="policy-toggle" title={p.isActive ? "Active" : "Disabled"}>
                             <input
                               type="checkbox"
                               checked={p.isActive}
                               onChange={() => fetcher.submit({ _action: "toggle", id: p.id }, { method: "post" })}
                             />
                             <span className="slider" />
-                          </label>
-                          <Button size="slim" onClick={() => openEdit(p)}>Edit</Button>
+                          </label>}
+                          <Button size="slim" disabled={busy || (draft && p.isActive)} onClick={() => { setConfirmId(null); openEdit(p); }}>Edit</Button>
                           <Button size="slim" tone="critical" onClick={() => {
                             if (confirm(`Delete policy "${p.name}"?`)) {
                               fetcher.submit({ _action: "delete", id: p.id }, { method: "post" });
@@ -265,8 +288,8 @@ export default function PoliciesPage() {
 
                       {/* Disabled notice */}
                       {!p.isActive && (
-                        <Banner tone="critical">
-                          <p>This policy is currently disabled — returns do not match against it.</p>
+                        <Banner tone="info">
+                          <p>This policy is disabled. Editing it will not enable it.</p>
                         </Banner>
                       )}
 
@@ -275,11 +298,12 @@ export default function PoliciesPage() {
                         <Badge tone="attention">{`Priority ${p.priority}`}</Badge>
                         <Badge tone="info">{`⏱ ≤ ${maxDays} days`}</Badge>
                         <Badge tone={Number(maxAmount) >= 200 ? "warning" : "success"}>{`≤ ${maxAmount} (shop currency)`}</Badge>
-                        {autoApprove ? (
+                        {autoApprove && !Number(fee) ? (
                           <Badge tone="success">Suggest approval</Badge>
                         ) : (
                           <Badge tone="critical">🔒 Manual review</Badge>
                         )}
+                        {draft && /^pa-[A-Z]{3}-strict-/.test(p.id) && <Badge>Manual above limit at activation</Badge>}
                         {Number(fee) > 0 && <Badge tone="warning">{`${fee}% restocking fee`}</Badge>}
                       </InlineStack>
                     </BlockStack>
@@ -288,6 +312,7 @@ export default function PoliciesPage() {
               );
             })
           )}
+          </BlockStack>
         </Layout.Section>
       </Layout>
 

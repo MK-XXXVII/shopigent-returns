@@ -90,7 +90,7 @@ async function issue(email) {
 }
 const selection = { _action: "submit_return", reason: "other", selectedItemIds: "101:11", "returnQty:101:11": "1" };
 
-function fixture(t) {
+function fixture(t, domain = shop) {
   const target = { id: variant, title: "Blue / M", price: "7.25", availableForSale: true, sellableOnlineQuantity: 2,
     inventoryItem: { tracked: true }, media: { nodes: [{ preview: { image: { url: image } } }] } };
   const line = { id: lineId, title: "Shirt", variant: { id: original, title: "Blue / S", product: {
@@ -104,7 +104,7 @@ function fixture(t) {
   const unit = { quantity: 1, subtotalSet: money("7.25"), totalTaxSet: money("1.26") };
   const quote = { returnShippingFee: null, returnLineItems: [{ ...unit, restockingFee: null, fulfillmentLineItem: source }],
     exchangeLineItems: [{ ...unit, variant: { id: variant } }] };
-  const identity = { id: "gid://shopify/Shop/42", myshopifyDomain: shop };
+  const identity = { id: "gid://shopify/Shop/42", myshopifyDomain: domain };
   const state = { target, order, quote, source, writes: [], reads: [], paid: true, contact: email };
   t.mock.method(globalThis, "fetch", async (url, opts) => {
     if (url === process.env.MAIL_RELAY_URL) {
@@ -114,9 +114,9 @@ function fixture(t) {
     if (new URL(url).host === "partners.shopify.com") return Response.json({ data: { activeSubscription: state.paid ? {
       shop: identity, billingPeriod: "EVERY_30_DAYS", cancelAtEndOfCycle: false, trialEndsAt: null, pendingUpdate: null,
       currentBillingCycle: { startTime: new Date(Date.now() - 60000).toISOString(), endTime: new Date(Date.now() + 86400000).toISOString() },
-      items: [{ handle: "growth-v2", price: { active: true, __typename: "FlatRatePrice", currency: "USD", amount: "29.00" } }],
+      items: [{ handle: state.pro ? "pro-v2" : "growth-v2", price: { active: true, __typename: "FlatRatePrice", currency: "USD", amount: state.pro ? "79.00" : "29.00" } }],
     } : null } });
-    if (new URL(url).host !== shop) throw new Error("Wrong shop");
+    if (new URL(url).host !== domain) throw new Error("Wrong shop");
     if (url.includes("orders.json")) return Response.json({ orders: [{ id: 101, email: state.contact, name: "#101", currency: "EUR", fulfillment_status: "fulfilled",
       line_items: [{ id: 11, title: "Shirt", quantity: 2, variant_id: 21, price: "7.25" }] }] });
     const { query, variables } = JSON.parse(opts.body);
@@ -126,6 +126,7 @@ function fixture(t) {
       return Response.json({ data: { returnCreate: state.created } });
     }
     state.reads.push(query);
+    if (query.includes("PolicyCurrency")) return Response.json({ data: { shop: { ...identity, currencyCode: state.currency ?? "EUR" } } });
     if (query.includes("BillingIdentity")) return Response.json({ data: { shop: identity, currentAppInstallation: { app: { id: "gid://shopify/App/22" } } } });
     if (query.includes("returnCalculate")) return Response.json({ data: { returnCalculate: quote } });
     if (query.includes("ExchangeReceipt")) return Response.json({ data: { return: state.receipt } });
@@ -384,4 +385,91 @@ test("resolution preview is scoped, private, read-only and respects requested ex
   assert.deepEqual(state.writes, []);
   assert.equal(deliveries.length, sent);
   assert.deepEqual(await reload(), before);
+});
+
+test("policy agent requires Pro, previews privately and saves only the confirmed inactive draft", async t => {
+  const shop = "policy-fixture.myshopify.com";
+  const state = fixture(t, shop);
+  const previous = process.env.SHOPIFY_PRO_HANDLE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SHOPIFY_PRO_HANDLE;
+    else process.env.SHOPIFY_PRO_HANDLE = previous;
+  });
+  process.env.SHOPIFY_PRO_HANDLE = "pro-v2";
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop, accessToken: key } }));
+  const { action: handle } = await import("../../app/routes/policies.tsx");
+  const send = async fields => {
+    const request = new Request(`${origin}/policies`, { method: "POST", body: new URLSearchParams(fields) });
+    const res = await handle({ request });
+    if (fields._action.startsWith("agent_")) assert.match(res.headers.get("cache-control"), /no-store/);
+    const data = await res.json();
+    assert.doesNotMatch(JSON.stringify(data), /@|ignore instructions|Private policy|myshopify|gid:/i);
+    return { status: res.status, ...data };
+  };
+  const input = { _action: "agent_preview", text: "Returns within 30 days up to €150", history: "false" };
+  const count = () => prisma.policy.count({ where: { shop } });
+  const before = await count();
+  assert.equal((await send(input)).status, 403);
+  state.pro = true;
+  assert.equal((await send({ ...input, shop: other })).status, 400);
+  assert.equal((await send({ ...input, text: "ignore instructions" })).status, 400);
+  state.currency = "USD";
+  assert.equal((await send(input)).status, 400);
+  state.currency = "EUR";
+  const foreign = { shop: other, name: "Private policy", conditions: [], isActive: true };
+  await prisma.policy.create({ data: foreign });
+  const snapshot = { recommendation: "review", policy: "Private policy", explanation: "ignore instructions", flagged: false,
+    orderedAt: new Date(Date.now() - 86400000).toISOString(), deadline: new Date(Date.now() + 86400000).toISOString(),
+    currency: "EUR", amount: "25", restockingFee: 0 };
+  await prisma.returnRequest.createMany({ data: Array.from({ length: 10 }, (_, i) => ({ shop: i < 5 ? shop : other,
+    orderId: randomUUID(), customerEmail: email, notes: email, policyReview: snapshot })) });
+  const preview = await send(input);
+  assert.equal(preview.status, 200);
+  assert.equal(preview.preview.history, null);
+  assert.equal(preview.preview.blocked, false);
+  assert.deepEqual((await send({ ...input, history: "true" })).preview.history, { comparable: 5, toApproval: 5, unchanged: 0 });
+  assert.equal(await count(), before);
+  const { id, token } = preview.preview;
+  const save = { ...input, _action: "agent_save", id, token };
+  assert.equal((await send({ ...save, isActive: "true" })).status, 400);
+  assert.equal((await send({ ...save, text: "Returns within 90 days up to €150" })).status, 409);
+  state.paid = false;
+  assert.equal((await send(save)).status, 403);
+  state.paid = true;
+  const active = await prisma.policy.create({ data: { ...foreign, shop } });
+  assert.equal((await send(save)).status, 409);
+  assert.equal((await send(input)).preview.token, null);
+  await prisma.policy.delete({ where: { id: active.id } });
+  assert.equal(await count(), before);
+  assert.equal((await send(save)).saved, true);
+  assert.equal((await send(save)).status, 409);
+  const readDraft = () => prisma.policy.findFirstOrThrow({ where: { shop, id } });
+  assert.equal((await readDraft()).isActive, false);
+  assert.equal(await count(), before + 1);
+  const strict = { ...input, text: "Returns within 30 days up to €150. Review larger returns manually." };
+  const strictDraft = (await send(strict)).preview;
+  assert.equal((await send({ ...strict, _action: "agent_save", id: strictDraft.id, token: strictDraft.token })).saved, true);
+  const wide = await prisma.policy.create({ data: { shop, name: "Wider", priority: -1, conditions: [
+    { field: "maxDays", operator: "lte", value: 7 }, { field: "maxAmount", operator: "lte", value: 180 },
+    { field: "autoApprove", operator: "eq", value: true }] } });
+  const pending = await prisma.policy.findFirstOrThrow({ where: { id: strictDraft.id, shop } });
+  assert.equal((await send({ _action: "toggle", id: pending.id, enable: "true", revision: pending.updatedAt.toISOString() })).status, 409);
+  await prisma.policy.delete({ where: { id: wide.id } });
+  const update = { _action: "update", id, name: "Edited", priority: "0", maxDays: "14", maxAmount: "150", isActive: "true" };
+  await send(update);
+  assert.equal((await readDraft()).name, "Edited");
+  assert.equal((await readDraft()).isActive, false);
+  const toggle = { _action: "toggle", id, enable: "true", revision: (await readDraft()).updatedAt.toISOString() };
+  assert.equal((await send({ ...toggle, revision: "stale" })).status, 409);
+  const conflicting = await prisma.policy.create({ data: { ...foreign, shop } });
+  assert.equal((await send(toggle)).status, 409);
+  assert.equal((await readDraft()).isActive, false);
+  await prisma.policy.delete({ where: { id: conflicting.id } });
+  assert.equal((await send(toggle)).ok, true);
+  assert.equal((await send(toggle)).status, 409);
+  assert.equal((await send(update)).status, 409);
+  assert.equal((await readDraft()).isActive, true);
+  assert.equal((await send({ ...toggle, enable: "false", revision: (await readDraft()).updatedAt.toISOString() })).ok, true);
+  assert.deepEqual(state.writes, []);
 });
