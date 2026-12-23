@@ -2,8 +2,15 @@ import prisma from "./db.server";
 import { ReturnStatus } from "@prisma/client";
 import { z } from "zod";
 import { readReview, agentSuggestion } from "./return-policy.server";
-import { getPlanTier, isToolAllowed } from "./plans.server";
+import { isToolAllowed } from "./plans.server";
+import { currentPlan } from "./subscription.server";
+import { reasons } from "./portal-orders.server";
 import { RETURNS_TOOLS } from "./mcp-types";
+
+async function agentTier(shop: string) {
+  const session = await prisma.session.findFirst({ where: { shop, isOnline: false }, select: { accessToken: true } });
+  return (await currentPlan(shop, session?.accessToken)).tier;
+}
 
 function jsonRpcError(id: string | number, code: number, message: string) {
   return { jsonrpc: "2.0", id, error: { code, message } };
@@ -30,8 +37,12 @@ export async function handleMcpRequest(body: any, shop?: string) {
         serverInfo: { name: "shopigent-returns", version: "0.1.0" },
       });
 
-    case "tools/list":
-      return jsonRpcResult(id, { tools: RETURNS_TOOLS });
+    case "tools/list": {
+      const merchant = shop && await prisma.shop.findUnique({ where: { shop }, select: { uninstalledAt: true } });
+      if (merchant && merchant.uninstalledAt) return jsonRpcError(id, -32001, "Tool unavailable");
+      const tier = shop && merchant ? await agentTier(shop) : "free";
+      return jsonRpcResult(id, { tools: RETURNS_TOOLS.filter(tool => isToolAllowed(tool.name, tier)) });
+    }
 
     // === Tool implementations ===
 
@@ -41,9 +52,17 @@ export async function handleMcpRequest(body: any, shop?: string) {
       // The registry is also the execution allowlist. No tool may issue merchant confirmation.
       if (!RETURNS_TOOLS.some((tool) => tool.name === toolName)) return jsonRpcError(id, -32601, "Tool unavailable");
       if (!shop) return jsonRpcError(id, -32602, "Shop required");
-      const merchant = await prisma.shop.findUnique({ where: { shop } });
-      if (merchant?.uninstalledAt || !isToolAllowed(toolName, getPlanTier(merchant?.planName)).allowed) {
+      const merchant = await prisma.shop.findUnique({ where: { shop }, select: { uninstalledAt: true } });
+      if (merchant?.uninstalledAt || (!isToolAllowed(toolName, "free") && (!merchant || !isToolAllowed(toolName, await agentTier(shop))))) {
         return jsonRpcError(id, -32001, "Tool unavailable");
+      }
+      if (toolName === "prevention_signals") {
+        const since = new Date(Date.now() - 30 * 86400000);
+        const rows = await prisma.returnRequest.groupBy({ by: ["reason"],
+          where: { shop, createdAt: { gte: since }, reason: { in: [...reasons] } },
+          _count: { _all: true }, orderBy: [{ _count: { reason: "desc" } }, { reason: "asc" }],
+        });
+        return jsonRpcToolResult(id, { advisoryOnly: true, since, categories: rows.map(r => ({ reason: r.reason, count: r._count._all })) });
       }
       if (toolName === "list_policies") {
         const policies = await prisma.policy.findMany({ where: { shop, isActive: true },
@@ -60,9 +79,6 @@ export async function handleMcpRequest(body: any, shop?: string) {
       }
       if (typeof args.returnId !== "string") return jsonRpcError(id, -32602, "Return required");
       if (toolName === "suggest_resolution") {
-        if (merchant?.planStatus !== "active" || !["growth", "pro"].includes(merchant.planName ?? "")) {
-          return jsonRpcError(id, -32001, "Active Growth or Pro subscription required");
-        }
         const proposal = agentSuggestion.safeParse(args);
         if (!proposal.success) return jsonRpcError(id, -32602, "Invalid suggestion");
         const saved = await prisma.$transaction(async (tx) => {

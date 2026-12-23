@@ -94,6 +94,7 @@ export async function applyPrivacy(tx: Tx, { shop, topic, triggeredAt }: Deliver
     throw new Error("Unconfirmed uninstall");
   }
   await revokeAccess(tx, shop);
+  await tx.portalUsage.deleteMany({ where: { shop } });
   await tx.policy.deleteMany({ where: { shop } });
   await tx.returnRequest.deleteMany({ where: { shop } });
   await tx.privacyRequest.deleteMany({ where: { shop } });
