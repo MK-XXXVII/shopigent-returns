@@ -2,7 +2,7 @@ import { Prisma, type ReturnRequest } from "@prisma/client";
 import { reasons } from "./portal-orders.server";
 import { z } from "zod";
 
-const condition = z.discriminatedUnion("field", [
+export const condition = z.discriminatedUnion("field", [
   z.object({ field: z.literal("maxDays"), operator: z.literal("lte"), value: z.number().int().min(0).max(3650) }),
   z.object({ field: z.literal("maxAmount"), operator: z.literal("lte"), value: z.number().finite().nonnegative() }),
   z.object({ field: z.literal("autoApprove"), operator: z.literal("eq"), value: z.boolean() }),
