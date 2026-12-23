@@ -55,7 +55,7 @@ export function portalOrders(orders: unknown[], email: string) {
     return [{
       id: order.id, name: order.name, items, createdAt: order.created_at,
       total: order.total_price ?? order.total_price_set?.shop_money?.amount ?? "0",
-      currency: order.currency ?? "USD",
+      currency: order.currency ?? null,
       fulfilled: order.fulfillment_status === "fulfilled",
     }];
   });
@@ -89,7 +89,7 @@ export function readSelection(form: FormData) {
 
 type Selection = NonNullable<ReturnType<typeof readSelection>>;
 type Order = ReturnType<typeof portalOrders>[number];
-export type PortalOrder = { orderId: string; orderName: string; items: Order["items"] };
+export type PortalOrder = { orderedAt?: string; fulfilled: boolean; currency: string | null; orderId: string; orderName: string; items: Order["items"] };
 
 // Selection is all-or-nothing. The email filter is not authentication.
 export function resolveSelection(selection: Selection, orders: Order[]) {
@@ -104,7 +104,7 @@ export function resolveSelection(selection: Selection, orders: Order[]) {
       if (found.length !== 1 || quantity > found[0].quantity) return null;
       items.push({ ...found[0], quantity });
     }
-    result.push({ orderId, orderName: order.name, items });
+    result.push({ orderId, orderName: order.name, items, orderedAt: order.createdAt, fulfilled: order.fulfilled, currency: order.currency });
   }
   return result;
 }

@@ -13,7 +13,7 @@ process.env.SHOPIFY_APP_URL = origin;
 const sessionToken = randomBytes(32).toString("base64url");
 const digest = (...parts) => createHmac("sha256", secret).update(JSON.stringify(["returns/v1", ...parts])).digest("hex");
 const writes = [];
-const tx = { portalSession: {
+const tx = { policy: { findMany: async () => [] }, shop: { findUnique: async () => null }, portalSession: {
   findUnique: async ({ where }) => where.tokenHash === digest("session", sessionToken) ? {
     ...where, shop, contactHash: digest("contact", shop, email), expiresAt: new Date(Date.now() + 60_000),
   } : null,
@@ -141,7 +141,7 @@ test("retry re-checks active requests without repeating the Shopify lookup", asy
     return run({ returnRequest: { findFirst: async ({ where }) => {
       checks++;
       assert.equal(where.shop, "example.myshopify.com");
-      assert.deepEqual(where.orderId.in, ["101"]);
+      assert.deepEqual(where.orderId.in, ["101", "gid://shopify/Order/101"]);
       if (attempts === 1) throw conflict();
       return { id: "winner" };
     } } });

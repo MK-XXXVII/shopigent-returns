@@ -2,7 +2,7 @@
 // Handles expiring offline access tokens by refreshing via OAuth
 
 import prisma from "./db.server";
-import * as crypto from "node:crypto";
+
 
 const API_VERSION = process.env.SHOPIFY_API_VERSION || "2026-07";
 
@@ -47,12 +47,14 @@ export async function shopifyAdminQuery(
         },
         body: JSON.stringify({ query, variables }),
       });
+      if (!retryResp.ok) throw new Error("Shopify request failed");
       return retryResp.json();
     }
     // If refresh also failed, throw
     throw new Error(`Shopify API token expired and refresh failed for ${shop}`);
   }
 
+  if (!response.ok) throw new Error("Shopify request failed");
   return response.json();
 }
 
@@ -150,116 +152,6 @@ export async function getOrdersByEmail(shop: string, accessToken: string, email:
   return readOrderResponse(response);
 }
 
-// Execute a refund via GraphQL mutation
-export async function executeRefund(
-  shop: string,
-  accessToken: string,
-  orderId: string,
-  amount: number,
-  restock: boolean = true,
-  reason: string = "Customer return"
-) {
-  const orderGid = orderId.startsWith("gid://")
-    ? orderId
-    : `gid://shopify/Order/${orderId}`;
-
-  // Step 1: Get order line items and payment transaction
-  const orderQuery = `{
-    order(id: "${orderGid}") {
-      id
-      transactions(first: 5) { edges { node { id amountSet { shopMoney { amount } } kind } } }
-      lineItems(first: 20) { edges { node { id quantity } } }
-    }
-  }`;
-
-  const orderResult = await shopifyAdminQuery(shop, accessToken, orderQuery);
-  const order = orderResult?.data?.order;
-  if (!order) {
-    console.error("[refund] Order lookup failed:", JSON.stringify(orderResult?.errors || orderResult));
-    // If protected customer data is blocked, try to refund without order lookup
-    const fallbackKey = crypto.randomUUID();
-    const directRefundQuery = `mutation refundCreate($input: RefundInput!){
-      refundCreate(input: $input) @idempotent(key: "${fallbackKey}") {
-        refund { id transactions(first: 10) { nodes { id status } } }
-        userErrors { field message }
-      }
-    }`;
-    const directResult = await shopifyAdminQuery(shop, accessToken, directRefundQuery, {
-      input: {
-        orderId: orderGid,
-        refundLineItems: [],
-        note: reason,
-        transactions: [{
-          amount: amount.toString(),
-          gateway: "cash",
-          kind: "REFUND",
-          orderId: orderGid,
-        }],
-      },
-    }, fallbackKey);
-    // Check top-level GraphQL errors
-    if (directResult?.errors?.length) {
-      throw new Error(`Refund GraphQL error: ${directResult.errors.map((e: any) => e.message).join(", ")}`);
-    }
-    const directErrors = directResult?.data?.refundCreate?.userErrors;
-    if (directErrors?.length > 0) {
-      throw new Error(`Refund failed: ${directErrors.map((e: any) => e.message).join(", ")}`);
-    }
-    return directResult?.data?.refundCreate?.refund;
-  }
-
-  // Find the payment transaction (captured/sale)
-  const paymentTx = order.transactions?.edges?.find(
-    (e: any) => e.node.kind === "CAPTURE" || e.node.kind === "SALE" || e.node.kind === "AUTHORIZATION"
-  )?.node;
-
-  // Build refund line items from the order
-  const refundLineItems = order.lineItems?.edges?.map((e: any) => ({
-    lineItemId: e.node.id,
-    quantity: e.node.quantity,
-    restockType: restock ? "RETURN" : "NO_RESTOCK",
-  })) || [];
-
-  // Step 2: Execute refund directly (no calculateRefund needed)
-  const idempotencyKey = crypto.randomUUID();
-  const execQuery = `mutation refundCreate($input: RefundInput!){
-    refundCreate(input: $input) @idempotent(key: "${idempotencyKey}") {
-      refund { id transactions(first: 10) { nodes { id status processedAt amountSet { shopMoney { amount } } } } }
-      userErrors { field message }
-    }
-  }`;
-
-  const execInput: any = {
-    orderId: orderGid,
-    refundLineItems,
-    note: reason,
-    // If there's a real payment transaction, reference it as parent.
-    // Otherwise use a manual/offline gateway refund (no parent_id needed).
-    transactions: paymentTx ? [{
-      parentId: paymentTx.id,
-      amount: amount.toString(),
-      gateway: "shopify",
-      kind: "REFUND",
-    }] : [{
-      amount: amount.toString(),
-      gateway: "cash",
-      kind: "REFUND",
-    }],
-  };
-
-  const execResult = await shopifyAdminQuery(shop, accessToken, execQuery, { input: execInput }, idempotencyKey);
-
-  // Check top-level GraphQL errors
-  if (execResult?.errors?.length) {
-    throw new Error(`Refund GraphQL error: ${execResult.errors.map((e: any) => e.message).join(", ")}`);
-  }
-  const execErrors = execResult?.data?.refundCreate?.userErrors;
-  if (execErrors?.length > 0) {
-    throw new Error(`Refund execution failed: ${execErrors.map((e: any) => e.message).join(", ")}`);
-  }
-
-  return execResult?.data?.refundCreate?.refund;
-}
 
 // Create a draft order for a replacement item (exchange)
 export async function createDraftOrder(

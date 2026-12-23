@@ -100,7 +100,7 @@ export function returnApprovedEmail(customerName: string, orderName: string, ref
       <p>Hi ${customerName},</p>
       <p>Your return for order <strong>${orderName}</strong> has been approved!</p>
       ${refundLine}
-      <p>Your refund will be processed within 3-5 business days.</p>
+      <p>Approval does not issue a refund. The store will confirm the next steps separately.</p>
     `),
   };
 }
@@ -133,15 +133,16 @@ export function storeCreditProcessedEmail(customerName: string, orderName: strin
   };
 }
 
-export function refundProcessedEmail(customerName: string, orderName: string, amount: number): EmailPayload {
+export function refundProcessedEmail(customerName: string, name: string, amount: string, currency: string): EmailPayload {
+  const orderName = name.replace(/[<>&\r\n]/g, "");
   return {
     to: "",
     subject: `Refund Processed — ${orderName}`,
     html: emailBody(`
       <h2 style="color:#47c1bf;margin-top:0">💰 Refund Processed</h2>
       <p>Hi ${customerName},</p>
-      <p>Your refund of <strong>$${amount.toFixed(2)}</strong> for order <strong>${orderName}</strong> has been processed.</p>
-      <p>The refund will appear on your payment method within 3-5 business days.</p>
+      <p>Your refund of <strong>${currency} ${amount}</strong> for order <strong>${orderName}</strong> has been processed.</p>
+      <p>Your payment provider determines when the credit appears.</p>
     `),
   };
 }

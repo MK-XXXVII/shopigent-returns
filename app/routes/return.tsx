@@ -9,9 +9,7 @@ import {
 } from "../lib/portal-auth.server";
 import { getOrdersByEmail } from "../lib/shopify-admin.server";
 import { portalFields, portalOrders, readSelection, resolveSelection } from "../lib/portal-orders.server";
-import { createShopifyReturn, approveShopifyReturn } from "../lib/shopify-return.server";
-import { generateAndEmailReturnLabel } from "../lib/return-label-notify.server";
-import { loadFraudRules, evaluateFraudRules } from "../lib/fraud-rules.server";
+
 
 // Customer Portal — public-facing, no Shopify auth required
 // Uses the store's stored offline access token to query the Admin API
@@ -139,135 +137,9 @@ async function handlePortal(request: Request) {
     }
 
     const createdCount = created.length;
-    let anyAutoApproved = false;
-    for (const { record: returnRec, items: selectedItems } of created) {
-      const { orderId } = returnRec;
-
-      // Auto-approve if policy matches
-      const policies = await prisma.policy.findMany({
-        where: { shop, isActive: true },
-        orderBy: { priority: "asc" },
-      });
-      const totalAmount = selectedItems.reduce((sum, item) => sum + Number(item.price) * item.quantity, 0);
-
-      // ── Fraud rule evaluation (custom rules + signals) ──────
-      const shopRec = await prisma.shop.findUnique({ where: { shop } });
-      const rules = loadFraudRules((shopRec?.config as any) || {});
-      const recentReturnCount = customerEmail
-        ? await prisma.returnRequest.count({
-            where: {
-              shop,
-              customerEmail,
-              createdAt: { gte: new Date(Date.now() - (rules.maxReturnsWindowDays || 30) * 86400000) },
-            },
-          })
-        : 0;
-      const fraudEval = evaluateFraudRules(
-        { totalAmount, customerEmail, customerCountry: undefined },
-        rules,
-        recentReturnCount
-      );
-      const fraudTriggered = fraudEval.triggeredRules.length > 0;
-      if (fraudTriggered) {
-        await prisma.fraudSignal.create({
-          data: {
-            returnId: returnRec.id,
-            signal: fraudEval.triggeredRules.map((t) => t.rule).join(","),
-            score: fraudEval.maxScore,
-            details: { rules: fraudEval.triggeredRules } as any,
-          },
-        });
-        await prisma.decisionLog.create({
-          data: { returnId: returnRec.id, actor: "auto", action: "fraud_flag", details: { ruleNames: fraudEval.triggeredRules.map((t) => t.rule) } as any },
-        });
-        // Keep PENDING for manual merchant review — skip auto-approve
-        await prisma.returnRequest.update({
-          where: { id: returnRec.id },
-          data: { status: "PENDING", decidedBy: null, decidedAt: null },
-        });
-      }
-
-      for (const policy of policies) {
-        const conditions = policy.conditions as any[];
-        const matches = conditions.every((c: any) => {
-          if (c.field === "maxDays") return true; // can't check days without order date
-          if (c.field === "maxAmount") return totalAmount <= c.value;
-          if (c.field === "minAmount") return totalAmount > c.value;
-          if (c.field === "autoApprove") return c.value === true;
-          if (c.field === "restockingFee") return true;
-          return true;
-        });
-        if (matches && !fraudTriggered && conditions.some((c: any) => c.field === "autoApprove" && c.value === true)) {
-          anyAutoApproved = true;
-          // Auto-approve the return
-          await prisma.returnRequest.update({
-            where: { id: returnRec.id },
-            data: { status: "APPROVED", decidedBy: "auto", decidedAt: new Date() },
-          });
-          await prisma.decisionLog.create({
-            data: { returnId: returnRec.id, actor: "auto", action: "approve", details: { source: "auto_policy", policy: policy.name, amount: totalAmount } },
-          });
-          // Try to create Shopify Return on the order
-          try {
-            let sess = await prisma.session.findFirst({ where: { shop, isOnline: false } });
-            if (!sess?.accessToken) {
-              sess = await prisma.session.findFirst({ where: { shop } });
-            }
-            if (sess?.accessToken) {
-              const variantItems = selectedItems.map((i) => ({
-                variantId: i.variantId,
-                quantity: i.quantity,
-              }));
-              const shopifyReturn = await createShopifyReturn(shop, sess.accessToken, orderId, variantItems, reason);
-              if (shopifyReturn.returnId) {
-                await prisma.returnRequest.update({
-                  where: { id: returnRec.id },
-                  data: { status: "APPROVED", shopifyReturnId: shopifyReturn.returnId },
-                });
-                await prisma.decisionLog.create({
-                  data: { returnId: returnRec.id, actor: "auto", action: "shopify_return", details: { returnId: shopifyReturn.returnId } },
-                });
-                // Auto-accept the return in Shopify (matches our policy approval)
-                const approved = await approveShopifyReturn(shop, sess.accessToken, shopifyReturn.returnId);
-                if (approved.success) {
-                  await prisma.decisionLog.create({
-                    data: { returnId: returnRec.id, actor: "auto", action: "shopify_approve", details: { returnId: shopifyReturn.returnId } },
-                  });
-                } else {
-                  console.error(`[portal] Shopify approve failed: ${approved.error}`);
-                }
-              }
-              if (shopifyReturn.error) {
-                console.error(`[portal] Shopify return failed: ${shopifyReturn.error}`);
-              }
-            }
-          } catch (err: any) {
-            console.error(`[portal] Shopify return error: ${err.message}`);
-          }
-          // Generate + email return label on auto-approve
-          if (returnRec.customerEmail) {
-            try {
-              const labelInfo = await generateAndEmailReturnLabel(shop, returnRec, { allowTest: true });
-              if (labelInfo.success && labelInfo.labelUrl) {
-                const labels = (returnRec.labels as any[]) || [];
-                labels.push({ type: "return_shipping", url: labelInfo.labelUrl, trackingNumber: labelInfo.trackingNumber || null, createdAt: new Date().toISOString() });
-                await prisma.returnRequest.update({ where: { id: returnRec.id }, data: { labels } });
-                await prisma.decisionLog.create({ data: { returnId: returnRec.id, actor: "auto", action: "label_sent", details: { url: labelInfo.labelUrl } } });
-              } else if (labelInfo.error) {
-                console.error(`[portal] Label failed: ${labelInfo.error}`);
-              }
-            } catch (e: any) {
-              console.error(`[portal] Label error: ${e.message}`);
-            }
-          }
-          break;
-        }
-      }
-    }
-
     return json({
       success: true,
-      message: `${createdCount} return request${createdCount > 1 ? "s" : ""} submitted${anyAutoApproved ? " and auto-approved!" : "!"} We'll review ${createdCount > 1 ? "them" : "it"} shortly.`,
+      message: `${createdCount} return request${createdCount > 1 ? "s" : ""} submitted for review. No refund has been issued.`,
     }, { headers: { "Set-Cookie": sessionCookie() } });
   }
 
@@ -481,7 +353,7 @@ export default function ReturnPortal() {
                         <InlineStack align="space-between">
                           <Text variant="headingSm" as="h3" fontWeight="bold">{order.name}</Text>
                           <Text variant="bodySm" as="span" tone="subdued">
-                            {new Date(order.createdAt).toLocaleDateString()} · {order.currency} ${orderTotal.toFixed(2)}
+                            {new Date(order.createdAt).toLocaleDateString()} · {order.currency} {orderTotal.toFixed(2)}
                           </Text>
                         </InlineStack>
                         <Text variant="bodySm" as="p" fontWeight="bold">Select items to return:</Text>
@@ -516,7 +388,7 @@ export default function ReturnPortal() {
                               <Text variant="bodySm" as="span" tone="subdued">× {parseFloat(item.price).toFixed(2)}</Text>
                               <Text variant="bodySm" as="span" tone="subdued">= </Text>
                               <Text variant="bodySm" as="span" fontWeight="bold">
-                                ${((quantities[`${order.id}:${item.id}`] ?? item.quantity) * parseFloat(item.price)).toFixed(2)}
+                                {order.currency} {((quantities[`${order.id}:${item.id}`] ?? item.quantity) * parseFloat(item.price)).toFixed(2)}
                               </Text>
                             </InlineStack>
                           </InlineStack>

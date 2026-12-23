@@ -1,0 +1,417 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
+import { PrismaClient } from "@prisma/client";
+
+// Private Unix socket, one connection. Proves transaction semantics, not multi-client contention.
+const origin = "https://returns.example.invalid";
+const shop = "fixture.myshopify.com";
+const folder = mkdtempSync(join(tmpdir(), "returns-"));
+const db = new PGlite();
+const server = new PGLiteSocketServer({ db, path: join(folder, ".s.PGSQL.5432"), maxConnections: 1 });
+const prisma = new PrismaClient({
+  datasourceUrl: `postgresql://postgres@localhost:5432/postgres?host=${encodeURIComponent(folder)}&connection_limit=1&sslmode=disable`,
+});
+const other = "other.myshopify.com";
+const email = "buyer@example.invalid";
+const key = randomBytes(32).toString("hex");
+let handleMcpRequest, reservePortalReturns;
+before(async () => {
+  const migrations = new URL("../../prisma/migrations/", import.meta.url);
+  for (const dir of readdirSync(migrations).filter((name) => /^\d+_/.test(name)).sort()) {
+    await db.exec(readFileSync(new URL(`${dir}/migration.sql`, migrations), "utf8"));
+  }
+  await server.start();
+  process.env.NODE_ENV = "test";
+  process.env.MAIL_RELAY_KEY = randomUUID();
+  process.env.MAIL_RELAY_URL = `${origin}/mail`;
+  process.env.SHOPIFY_API_SECRET = key;
+  process.env.SHOPIFY_API_KEY = randomBytes(16).toString("hex");
+  process.env.SHOPIFY_APP_URL = origin;
+  globalThis.__prisma = prisma;
+  globalThis.fetch = async () => { throw new Error("External calls disabled"); };
+  ({ handleMcpRequest } = await import("../../app/lib/mcp-handler.server.ts"));
+  ({ reservePortalReturns } = await import("../../app/lib/portal-requests.server.ts"));
+  process.env.CONFIRMATION_TOKEN_SECRET = randomBytes(32).toString("hex");
+});
+
+after(async () => {
+  await prisma.$disconnect();
+  await server.stop();
+  await db.close();
+  rmSync(folder, { recursive: true, force: true });
+});
+
+const item = { id: "22", variantId: "gid://shopify/ProductVariant/2", title: "Sample", price: "50.00", quantity: 1, sku: "" };
+const call = (name, args, tenant = shop) => handleMcpRequest({ method: "tools/call", id: 1, params: { name, arguments: args } }, tenant);
+
+test("merchant and agent see the portal policy snapshot even after policies change", async () => {
+  const contactHash = randomUUID(), tokenHash = randomUUID();
+  await prisma.portalSession.create({ data: { shop, contactHash, tokenHash, expiresAt: new Date(Date.now() + 60_000) } });
+  const policy = await prisma.policy.create({ data: { shop, name: "30 days", conditions: [
+    { field: "maxDays", operator: "lte", value: 30 }, { field: "maxAmount", operator: "lte", value: 100 },
+    { field: "autoApprove", operator: "eq", value: true },
+  ] } });
+  const [{ record }] = await reservePortalReturns(prisma, { shop, email, contactHash, tokenHash }, "other", [{
+    orderId: "11", orderName: "#11", items: [item], orderedAt: new Date(Date.now() - 86400000).toISOString(), fulfilled: true, currency: "EUR",
+  }]);
+  await prisma.policy.delete({ where: { id: policy.id } });
+  assert.equal(record.status, "PENDING");
+  assert.equal(record.policyReview.recommendation, "approve");
+  assert.equal(await prisma.decisionLog.count({ where: { returnId: record.id, action: "policy_review" } }), 1);
+  for (const name of ["analyze_return", "get_policy_recommendation"]) {
+    const result = await call(name, { returnId: record.id });
+    const report = JSON.parse(result.result.content[0].text);
+    assert.deepEqual(report.review, record.policyReview);
+    assert.equal(report.advisoryOnly, true);
+    assert.ok(report.draft);
+    assert.equal((await call(name, { returnId: record.id }, other)).error.code, -32602);
+  }
+});
+
+test("agents cannot self-confirm, approve, deny, or read other shops", async () => {
+  const row = await prisma.returnRequest.create({ data: { shop: other, orderId: "21", items: [item] } });
+  await prisma.shop.create({ data: { shop, id: shop, planName: "pro" } });
+  const list = await handleMcpRequest({ method: "tools/list", id: 2 }, shop);
+  for (const name of ["issue_confirmation_token", "approve_return", "deny_return"]) {
+    assert.ok(!list.result.tools.some((tool) => tool.name === name));
+    assert.equal((await call(name, { returnId: row.id })).error.code, -32601);
+  }
+  assert.equal((await call("check_fraud", { returnId: row.id })).error.code, -32602);
+  assert.ok(!(await call("list_returns", { shop: other })).result.content[0].text.includes(row.id));
+});
+
+test("quick action cannot turn an agent key into a refund or approval", async () => {
+  const { createHash } = await import("node:crypto");
+  const { action } = await import("../../app/routes/api.quick-action.tsx");
+  const bearer = randomUUID();
+  await prisma.shop.upsert({ where: { shop }, update: { mcpApiKeyHash: createHash("sha256").update(bearer).digest("hex") },
+    create: { shop, id: shop, mcpApiKeyHash: createHash("sha256").update(bearer).digest("hex") } });
+  const row = await prisma.returnRequest.create({ data: { shop, orderId: "23" } });
+  const request = new Request(`${origin}/api/quick-action`, { method: "POST", headers: { authorization: `Bearer ${bearer}` },
+    body: JSON.stringify({ action: "issue_token", returnId: row.id }) });
+  assert.equal((await action({ request })).status, 403);
+});
+
+// Transport boundary only: exercise the real Shopify query construction and Prisma writes.
+const gid = "gid://shopify/Order/901";
+const lineId = "gid://shopify/LineItem/22";
+const payment = "gid://shopify/OrderTransaction/1";
+const money = (amount, currencyCode = "EUR") => ({ presentmentMoney: { amount, currencyCode } });
+function estimate() {
+  return { data: { order: { id: gid, refundable: true, presentmentCurrencyCode: "EUR", suggestedRefund: {
+    amountSet: money("42.35"), maximumRefundableSet: money("80.00"), totalTaxSet: money("7.35"),
+    discountedSubtotalSet: money("35.00"), refundLineItems: [{ lineItem: { id: lineId, refundableQuantity: 2 }, quantity: 1 }],
+    suggestedTransactions: [{ kind: "SUGGESTED_REFUND", gateway: "shopify_payments", amountSet: money("42.35"),
+      parentTransaction: { id: payment, status: "SUCCESS", kind: "SALE", manualPaymentGateway: false } }],
+  } } } };
+}
+function receipt() {
+  return { data: { refundCreate: { userErrors: [], refund: {
+    id: "gid://shopify/Refund/555", order: { id: gid }, totalRefundedSet: money("42.35"),
+    transactions: { pageInfo: { hasNextPage: false }, nodes: [{ status: "SUCCESS", kind: "REFUND", parentTransaction: { id: payment }, amountSet: money("42.35") }] },
+  } } } };
+}
+const candidate = (data = {}) => prisma.returnRequest.create({ data: { shop, orderId: "901", status: "APPROVED", items: [item], ...data } });
+const reload = (row) => prisma.returnRequest.findUniqueOrThrow({ where: { id: row.id }, include: { decisionLogs: true } });
+function transport(t, mutate = receipt, calculate = estimate) {
+  const writes = [];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    assert.equal(new URL(url).host, shop);
+    const body = JSON.parse(opts.body);
+    if (body.query.includes("refundCreate")) {
+      writes.push(body);
+      return Response.json(await mutate());
+    }
+    assert.match(body.query, /suggestedRefund/);
+    return Response.json(await calculate());
+  });
+  return writes;
+}
+async function step(row, confirmation) {
+  const { refundStep } = await import("../../app/lib/refund.server.ts");
+  return refundStep(prisma, row, key, confirmation);
+}
+test("Shopify quotes the selected quantity after discounts and tax; concurrent confirmations claim once", async (t) => {
+  const writes = transport(t);
+  const row = await candidate();
+  const quote = await step(row);
+  assert.equal(quote.amount, "42.35");
+  assert.equal(quote.tax, "7.35");
+  assert.equal(quote.currency, "EUR");
+  assert.equal(writes.length, 0);
+  const outcomes = await Promise.all([step(row, quote.token), step(row, quote.token)]);
+  assert.equal(outcomes.filter((r) => r.success).length, 1);
+  assert.equal(writes.length, 1);
+  const [{ query, variables }] = writes;
+  assert.match(query, /@idempotent\(key: \$key\)/);
+  assert.deepEqual(variables.input.refundLineItems, [{ lineItemId: lineId, quantity: 1, restockType: "NO_RESTOCK" }]);
+  assert.equal(variables.input.transactions[0].amount, "42.35");
+  assert.equal(variables.input.transactions[0].parentId, payment);
+  assert.equal(variables.input.notify, false);
+  const saved = await reload(row);
+  assert.equal(saved.operationKey, variables.key);
+  assert.equal(saved.status, "REFUNDED");
+  assert.equal(saved.refundCurrency, "EUR");
+  assert.equal(saved.refundAmount.toString(), "42.35");
+  assert.ok(saved.decisionLogs.some((log) => log.action === "refund_confirmed"));
+});
+
+for (const scenario of ["timeout", "userErrors", "pending", "mismatch", "missing ID", "graphql"]) {
+  test(`${scenario}: uncertain payments stay locked without a refund record, email or second mutation`, async (t) => {
+    const writes = transport(t, () => {
+      if (scenario === "timeout") throw new Error("Unavailable");
+      const response = receipt();
+      const result = response.data.refundCreate;
+      if (scenario === "userErrors") result.userErrors.push({ field: "input" });
+      if (scenario === "pending") result.refund.transactions.nodes[0].status = "PENDING";
+      if (scenario === "mismatch") result.refund.totalRefundedSet = money("99");
+      if (scenario === "missing ID") delete result.refund.id;
+      if (scenario === "graphql") response.errors = [{ message: "error" }];
+      return response;
+    });
+    const row = await candidate({ customerEmail: email });
+    const quote = await step(row);
+    assert.ok((await step(row, quote.token)).error);
+    const saved = await reload(row);
+    assert.equal(saved.operation, "review_refund");
+    assert.equal(saved.refundAmount, null);
+    assert.equal(saved.status, "APPROVED");
+    assert.ok((await step(saved, quote.token)).error);
+    assert.equal(writes.length, 1);
+    assert.equal(globalThis.fetch.mock.calls.length, 3);
+  });
+}
+
+test("refuse stale previews, mismatched currencies, missing lines and insufficient balances", async (t) => {
+  const data = estimate();
+  const writes = transport(t, receipt, () => data);
+  const suggestion = data.data.order.suggestedRefund;
+  const row = await candidate();
+  const quote = await step(row);
+  suggestion.totalTaxSet = money("8");
+  assert.ok((await step(row, quote.token)).error);
+  suggestion.totalTaxSet = money("7.35", "USD");
+  assert.ok((await step(row)).error);
+  suggestion.totalTaxSet = money("7.35");
+  suggestion.maximumRefundableSet = money("40");
+  assert.ok((await step(row)).error);
+  suggestion.maximumRefundableSet = money("50");
+  suggestion.refundLineItems[0].lineItem.refundableQuantity = 0;
+  assert.ok((await step(row)).error);
+  for (const status of ["PENDING", "DENIED", "CLOSED", "REFUNDED", "EXCHANGE"]) assert.ok((await step({ ...row, status })).error);
+  assert.equal(writes.length, 0);
+});
+
+test("blocked and completed payments survive a live status refresh", async (t) => {
+  const { syncReturnFromShopify } = await import("../../app/lib/shopify-sync.server.ts");
+  const ret = "gid://shopify/Return/952";
+  await prisma.session.create({ data: { shop, state: "", accessToken: key } });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: { return: { id: ret, status: "CLOSED" } } }));
+  for (const row of [await candidate({ status: "REFUNDED", shopifyReturnId: ret }), await candidate({ operation: "review_refund", operationKey: randomUUID(), shopifyReturnId: ret })]) {
+    await syncReturnFromShopify(shop, ret, row.id);
+    assert.equal((await reload(row)).status, row.status);
+  }
+});
+
+test("approval is scoped to the chosen decision and never issues a refund", async (t) => {
+  const { decide } = await import("../../app/lib/return-actions.server.ts");
+  const row = await candidate({ status: "PENDING", shopifyReturnId: "gid://shopify/Return/23" });
+  const calls = t.mock.method(globalThis, "fetch", async (url, opts) => {
+    const { query } = JSON.parse(opts.body);
+    assert.match(query, /returnApproveRequest/);
+    return Response.json({ data: { returnApproveRequest: { return: { id: row.shopifyReturnId, status: "OPEN" }, userErrors: [] } } });
+  });
+  const { token } = await decide(prisma, row, key, "approve");
+  assert.ok((await decide(prisma, row, key, "deny", token)).error);
+  assert.ok((await decide(prisma, row, key, "approve", token)).success);
+  assert.ok((await decide(prisma, row, key, "approve", token)).error);
+  assert.equal(calls.mock.calls.length, 1);
+  const saved = await reload(row);
+  assert.equal(saved.status, "APPROVED");
+  assert.equal(saved.operationKey, null);
+  assert.equal(saved.refundAmount, null);
+});
+
+test("an unconfirmed approval cannot notify success or move a pending return", async (t) => {
+  const { decide } = await import("../../app/lib/return-actions.server.ts");
+  const row = await candidate({ status: "PENDING", shopifyReturnId: "gid://shopify/Return/20" });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: { returnApproveRequest: { return: { id: row.shopifyReturnId, status: "REQUESTED" }, userErrors: [] } } }));
+  const { token } = await decide(prisma, row, key, "approve");
+  assert.ok((await decide(prisma, row, key, "approve", token)).error);
+  assert.equal((await reload(row)).status, "PENDING");
+});
+
+test("creation uses the correct fulfilled order line even when variants repeat", async (t) => {
+  const { createShopifyReturn } = await import("../../app/lib/shopify-return.server.ts");
+  const payloads = [];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    const { query, variables } = JSON.parse(opts.body);
+    if (query.includes("fulfillmentLineItems")) return Response.json({ data: { order: { id: gid, fulfillments: [{ fulfillmentLineItems: {
+      edges: [20, 22].map((id) => ({ node: { id: `gid://shopify/FulfillmentLineItem/${id}`, quantity: 1,
+        lineItem: { id: `gid://shopify/LineItem/${id}`, variant: { id: item.variantId } } } })),
+    } }] } } });
+    payloads.push(variables.input);
+    return Response.json({ data: { returnRequest: { return: { id: "gid://shopify/Return/3", status: "REQUESTED" }, userErrors: [] } } });
+  });
+  await createShopifyReturn(shop, key, gid, [item]);
+  assert.equal(payloads[0].returnLineItems[0].fulfillmentLineItemId, "gid://shopify/FulfillmentLineItem/22");
+  await createShopifyReturn(shop, key, gid, [{ ...item, quantity: 2 }]);
+  assert.equal(payloads.length, 1);
+});
+
+test("an eligible agent can save a clearly attributed proposal, not change a decision or pay", async () => {
+  const row = await candidate({ status: "PENDING" });
+  const args = { returnId: row.id, recommendation: "review", reason: "Check the seal before accepting this item." };
+  await prisma.shop.upsert({ where: { shop }, update: { planStatus: "cancelled" }, create: { shop, id: shop, planName: "pro", planStatus: "cancelled" } });
+  assert.ok((await call("suggest_resolution", args)).error);
+  await prisma.shop.update({ where: { shop }, data: { planName: "pro", planStatus: "active" } });
+  assert.ok((await call("suggest_resolution", { ...args, recommendation: "refund" })).error);
+  const foreign = await candidate({ shop: other, status: "PENDING" });
+  assert.ok((await call("suggest_resolution", { ...args, returnId: foreign.id })).error);
+  assert.ok((await call("suggest_resolution", args)).result);
+  const saved = await reload(row);
+  assert.equal(saved.aiDecision.reason, args.reason);
+  assert.equal(saved.status, "PENDING");
+  assert.equal(saved.refundAmount, null);
+  assert.equal(saved.decisionLogs[0].actor, "agent");
+  assert.equal((await reload(foreign)).aiDecision, null);
+});
+
+test("merchant action previews before payment, rejects bare POST and scopes records by shop", async (t) => {
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop, accessToken: key } }));
+  const { action, loader } = await import("../../app/routes/returns.$id.tsx");
+  const writes = transport(t);
+  const submit = (row, fields) => action({ params: { id: row.id }, request: new Request(origin, {
+    method: "POST", body: new URLSearchParams(fields),
+  }) });
+  const row = await candidate();
+  const foreign = await candidate({ shop: other });
+  const loaded = await (await loader({ params: { id: row.id }, request: new Request(origin) })).json();
+  assert.ok(!("operationKey" in loaded.record));
+  await assert.rejects(loader({ params: { id: foreign.id }, request: new Request(origin) }), { status: 404 });
+  assert.equal((await submit(foreign, { _action: "preview_refund" })).status, 404);
+  assert.equal((await submit(row, { _action: "process_refund" })).status, 400);
+  const preview = await (await submit(row, { _action: "preview_refund" })).json();
+  assert.equal(preview.currency, "EUR");
+  assert.equal(writes.length, 0);
+  const response = await submit(row, { _action: "process_refund", confirmationToken: preview.token });
+  assert.ok((await response.json()).success);
+  assert.equal(writes.length, 1);
+});
+
+test("policy changes cannot modify another tenant and a zero-day limit is not increased", async (t) => {
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop } }));
+  const { action } = await import("../../app/routes/policies.tsx");
+  const submit = (fields) => action({ request: new Request(origin, { method: "POST", body: new URLSearchParams(fields) }) });
+  const row = await prisma.policy.create({ data: { shop: other, name: "Private" } });
+  await submit({ _action: "toggle", id: row.id });
+  assert.equal((await prisma.policy.findUniqueOrThrow({ where: { id: row.id } })).isActive, true);
+  await submit({ _action: "create", name: "Zero", maxDays: "0", maxAmount: "0", restockingFee: "0", description: "" });
+  const saved = await prisma.policy.findFirstOrThrow({ where: { shop, name: "Zero" } });
+  assert.equal(saved.conditions[0].value, 0);
+  assert.equal(saved.conditions[1].value, 0);
+});
+
+test("reported totals never add currencies together", async () => {
+  const { refundTotals } = await import("../../app/lib/refund.server.ts");
+  for (const [refundCurrency, refundAmount] of [["EUR", "3.4"], ["EUR", "0.6"], ["USD", "5.2"], [null, "10"]]) {
+    await candidate({ shop: other, status: "REFUNDED", refundCurrency, refundAmount });
+  }
+  assert.equal(await refundTotals(prisma, other), "EUR 4.00 · USD 5.20 · 1 unverified");
+});
+
+test("a failed order lookup never falls back to a mutation, even at confirmation", async (t) => {
+  const row = await candidate();
+  const writes = transport(t, receipt, () => { throw new Error("Unavailable"); });
+  assert.ok((await step(row, "missing")).error);
+  assert.equal(writes.length, 0);
+  assert.equal((await reload(row)).operationKey, null);
+});
+
+test("split payments must reconcile all successful transactions before customer notification", async (t) => {
+  const row = await candidate({ customerEmail: email });
+  const allocated = estimate();
+  const first = allocated.data.order.suggestedRefund.suggestedTransactions[0];
+  first.amountSet = money("40");
+  const secondId = "gid://shopify/OrderTransaction/2";
+  allocated.data.order.suggestedRefund.suggestedTransactions.push({ ...first, amountSet: money("2.35"), parentTransaction: { ...first.parentTransaction, id: secondId } });
+  const complete = receipt();
+  const nodes = complete.data.refundCreate.refund.transactions.nodes;
+  nodes[0].amountSet = money("40");
+  nodes.push({ ...nodes[0], parentTransaction: { id: secondId }, amountSet: money("2.35") });
+  const notifications = [];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (!body.query) {
+      notifications.push({ status: (await reload(row)).status, text: body.text });
+      return new Response(null, { status: 200 });
+    }
+    return Response.json(body.query.includes("refundCreate") ? complete : allocated);
+  });
+  const { token } = await step(row);
+  assert.equal(notifications.length, 0);
+  assert.ok((await step(row, token)).success);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].status, "REFUNDED");
+  assert.match(notifications[0].text, /EUR 42.35/);
+});
+
+test("a non-success HTTP response cannot approve a return", async (t) => {
+  const { decide } = await import("../../app/lib/return-actions.server.ts");
+  const row = await candidate({ status: "PENDING", shopifyReturnId: "gid://shopify/Return/55" });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: { returnApproveRequest: { return: { id: row.shopifyReturnId, status: "OPEN" }, userErrors: [] } } }, { status: 502 }));
+  const { token } = await decide(prisma, row, key, "approve");
+  assert.ok((await decide(prisma, row, key, "approve", token)).error);
+  assert.equal((await reload(row)).status, "PENDING");
+});
+
+test("a verified refusal without a refund unlocks a fresh preview, not replay of the previous token", async (t) => {
+  const row = await candidate();
+  const writes = transport(t, () => ({ data: { refundCreate: { refund: null, userErrors: [{ field: ["input", "transactions"] }] } } }));
+  const { token } = await step(row);
+  assert.ok((await step(row, token)).error);
+  const saved = await reload(row);
+  assert.equal(saved.operation, null);
+  assert.equal(saved.operationKey, null);
+  assert.equal(saved.refundAmount, null);
+  assert.ok(saved.decisionLogs.some((log) => log.action === "refund_rejected"));
+  assert.ok((await step(saved, token)).error);
+  assert.ok((await step(saved)).token);
+  assert.equal(writes.length, 1);
+});
+
+test("Shopify rejecting an approval leaves a pending request available for a new decision", async (t) => {
+  const { decide } = await import("../../app/lib/return-actions.server.ts");
+  const row = await candidate({ status: "PENDING", shopifyReturnId: "gid://shopify/Return/221" });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: { returnApproveRequest: { return: null, userErrors: [{ message: "Rejected" }] } } }));
+  const { token } = await decide(prisma, row, key, "approve");
+  assert.ok((await decide(prisma, row, key, "approve", token)).error);
+  const saved = await reload(row);
+  assert.equal(saved.operation, null);
+  assert.equal(saved.status, "PENDING");
+  assert.ok(saved.decisionLogs.some((log) => log.action === "approve_rejected"));
+});
+
+test("totals explicitly disclose refunded returns without verified amounts", async () => {
+  const tenant = "unpriced.myshopify.com";
+  const { refundTotals } = await import("../../app/lib/refund.server.ts");
+  await candidate({ shop: tenant, status: "REFUNDED", refundId: "123" });
+  await candidate({ shop: tenant, status: "REFUNDED", refundCurrency: "EUR", refundAmount: "4" });
+  assert.equal(await refundTotals(prisma, tenant), "EUR 4.00 · 1 unverified");
+});
+
+test("an incomplete refusal payload stays locked for investigation", async (t) => {
+  const row = await candidate();
+  transport(t, () => ({ data: { refundCreate: { refund: null, userErrors: [null] } } }));
+  const { token } = await step(row);
+  assert.ok((await step(row, token)).error);
+  assert.equal((await reload(row)).operation, "review_refund");
+});

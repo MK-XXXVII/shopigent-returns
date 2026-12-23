@@ -22,7 +22,7 @@ const update = z.object({
   })).optional(),
 });
 const statuses = new Map<string, ReturnStatus>([
-  ["OPEN", "APPROVED"], ["PARTIALLY_REFUNDED", "APPROVED"], ["REFUNDED", "REFUNDED"],
+  ["OPEN", "APPROVED"], ["REFUNDED", "REFUNDED"],
   ["CANCELLED", "DENIED"], ["CANCELED", "DENIED"],
   ["DECLINED", "DENIED"], ["REQUESTED", "PENDING"], ["REVIEWING", "PENDING"], ["CLOSED", "CLOSED"],
 ]);
@@ -52,28 +52,26 @@ async function syncReturn(tx: Tx, shop: string, raw: unknown) {
   const gid = `gid://shopify/Return/${numeric}`;
   if (body.admin_graphql_api_id && body.admin_graphql_api_id !== gid) return;
   const order = (body.order?.id ?? body.order_id)?.split("/").at(-1);
-  const orders = order ? [order, `gid://shopify/Order/${order}`] : [];
-  let candidates = await tx.returnRequest.findMany({ where: { shop, shopifyReturnId: { in: [numeric, gid] } }, take: 2 });
-  if (!candidates.length && order) {
-    // Never reassign an already linked or ambiguous return by its order number.
-    candidates = await tx.returnRequest.findMany({
-      where: { shop, orderId: { in: orders }, shopifyReturnId: null, status: { in: ["PENDING", "APPROVED", "EXCHANGE", "SHIPPED"] } }, take: 2,
-    });
-  }
+  const candidates = await tx.returnRequest.findMany({ where: { shop, shopifyReturnId: { in: [numeric, gid] } }, take: 2 });
   if (candidates.length !== 1) return;
   const [record] = candidates;
-  if ((order && !orders.includes(record.orderId)) || (record.status === "REFUNDED" && status !== "REFUNDED")) return;
+  if (record.operation || record.operationKey || (order && ![order, `gid://shopify/Order/${order}`].includes(record.orderId)) ||
+    !["PENDING", "APPROVED", "SHIPPED"].includes(record.status)) return;
+  if (status === "PENDING" || (status === "APPROVED" && record.status !== "PENDING")) return;
   const data: Prisma.ReturnRequestUpdateInput = { status, shopifyReturnId: gid };
-  const paid = body.refunds?.[0] ?? body.refund;
-  if (paid?.id) data.refundId = paid.id;
-  const amount = paid?.transactions?.[0]?.amount;
-  if (amount) data.refundAmount = amount;
+  // External payments are not our mutation receipt. Do not copy the first transaction as the total.
+  if (status === "REFUNDED") {
+    const paid = body.refunds?.[0] ?? body.refund;
+    if (!paid?.id) return;
+    data.refundId = paid.id;
+  }
+
   if (body.refund_line_items && Array.isArray(record.items) && !record.items.length) {
     data.items = body.refund_line_items.map((item) => ({
       title: item.line_item?.title || item.title || "Item", quantity: item.quantity ?? 1, price: item.price ?? "0",
     }));
   }
-  await tx.returnRequest.update({ where: { id: record.id, shop }, data });
+  await tx.returnRequest.update({ where: { id: record.id, shop, operation: null, updatedAt: record.updatedAt }, data });
   await tx.decisionLog.create({ data: {
     returnId: record.id, actor: "shopify_webhook", action: "status_sync",
     details: { from: record.status, to: status, shopifyStatus: body.status, returnId: gid },

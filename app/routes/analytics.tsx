@@ -10,6 +10,7 @@ import {
 } from "@shopify/polaris";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
+import { refundTotals } from "../lib/refund.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await shopify.authenticate.admin(request);
@@ -26,11 +27,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   statusCounts.forEach((s) => { statusMap[s.status] = s._count; });
 
   // Total refunded amount
-  const refundAgg = await prisma.returnRequest.aggregate({
-    where: { shop, status: "REFUNDED" },
-    _sum: { refundAmount: true },
-  });
-  const totalRefunded = refundAgg._sum.refundAmount || 0;
+  const totalRefunded = await refundTotals(prisma, shop);
 
   // Auto-approved (decidedBy = agent)
   const autoApproved = await prisma.returnRequest.count({
@@ -56,19 +53,19 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const recentReturns = await prisma.returnRequest.findMany({
     where: { shop, createdAt: { gte: thirtyDaysAgo } },
     orderBy: { createdAt: "asc" },
-    select: { createdAt: true, status: true, refundAmount: true },
+    select: { createdAt: true, status: true },
   });
 
   // Group by day
-  const dailyCounts: Record<string, { total: number; approved: number; refunded: number; amount: number }> = {};
+  const dailyCounts: Record<string, { total: number; approved: number; refunded: number }> = {};
   recentReturns.forEach((r) => {
     const day = new Date(r.createdAt).toISOString().slice(0, 10);
-    if (!dailyCounts[day]) dailyCounts[day] = { total: 0, approved: 0, refunded: 0, amount: 0 };
+    if (!dailyCounts[day]) dailyCounts[day] = { total: 0, approved: 0, refunded: 0 };
     dailyCounts[day].total++;
     if (r.status === "APPROVED" || r.status === "REFUNDED") dailyCounts[day].approved++;
     if (r.status === "REFUNDED") {
       dailyCounts[day].refunded++;
-      dailyCounts[day].amount += parseFloat(String(r.refundAmount || 0));
+
     }
   });
   const dailyData = Object.entries(dailyCounts)
@@ -134,7 +131,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       denied: statusMap.DENIED || 0,
       refunded: statusMap.REFUNDED || 0,
       exchange: statusMap.EXCHANGE || 0,
-      totalRefunded: Number(totalRefunded),
+      totalRefunded,
       autoApproved,
       autoRate: totalReturns > 0 ? Math.round((autoApproved / totalReturns) * 100) : 0,
       avgResolutionHours,
@@ -242,7 +239,7 @@ export default function AnalyticsPage() {
               <StatCard label="Approved" value={stats.approved} tone="success" icon="✅" gradient="linear-gradient(135deg,#10B981,#059669)" />
               <StatCard label="Denied" value={stats.denied} tone="critical" icon="🚫" gradient="linear-gradient(135deg,#F43F5E,#DC2626)" />
               <StatCard label="Refunded" value={stats.refunded} icon="💸" gradient="linear-gradient(135deg,#3B82F6,#06B6D4)" />
-              <StatCard label="Total Refunded" value={stats.totalRefunded} prefix="$" icon="💰" gradient="linear-gradient(135deg,#8B5CF6,#7C3AED)" />
+              <StatCard label="Refunded by currency" value={stats.totalRefunded} icon="💰" gradient="linear-gradient(135deg,#8B5CF6,#7C3AED)" />
             </div>
 
             {/* Auto-resolution / risk metrics */}

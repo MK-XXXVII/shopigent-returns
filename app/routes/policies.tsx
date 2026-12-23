@@ -67,11 +67,18 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const description = formData.get("description") as string;
     const priority = parseInt(formData.get("priority") as string) || 0;
     const isActive = formData.get("isActive") === "true";
+    const days = Number(formData.get("maxDays"));
+    const cap = Number(formData.get("maxAmount"));
+    const fee = Number(formData.get("restockingFee"));
+    if (!Number.isInteger(days) || days < 0 || days > 3650 || !Number.isFinite(cap) || cap < 0 ||
+      !Number.isFinite(fee) || fee < 0 || fee > 100 || !name?.trim()) {
+      return json({ ok: false, error: "Check the policy name and limits." }, { status: 400 });
+    }
     const conditions = [
-      { field: "maxDays", operator: "lte", value: parseInt(formData.get("maxDays") as string) || 30 },
-      { field: "maxAmount", operator: "lte", value: parseFloat(formData.get("maxAmount") as string) || 9999 },
+      { field: "maxDays", operator: "lte", value: days },
+      { field: "maxAmount", operator: "lte", value: cap },
       { field: "autoApprove", operator: "eq", value: formData.get("autoApprove") === "true" },
-      { field: "restockingFee", operator: "eq", value: parseFloat(formData.get("restockingFee") as string) || 0 },
+      { field: "restockingFee", operator: "eq", value: fee },
       { field: "requiresReturnLabel", operator: "eq", value: formData.get("requiresReturnLabel") === "true" },
     ];
     if (_action === "create") {
@@ -80,17 +87,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       });
     } else if (id) {
       await prisma.policy.update({
-        where: { id },
+        where: { id, shop: session.shop },
         data: { name, description, priority, isActive, conditions },
       });
     }
   } else if (_action === "delete") {
-    await prisma.policy.delete({ where: { id: formData.get("id") as string } });
+    await prisma.policy.delete({ where: { shop: session.shop, id: formData.get("id") as string } });
   } else if (_action === "toggle") {
     const id = formData.get("id") as string;
-    const policy = await prisma.policy.findUnique({ where: { id } });
+    const policy = await prisma.policy.findUnique({ where: { id, shop: session.shop } });
     if (policy) {
-      await prisma.policy.update({ where: { id }, data: { isActive: !policy.isActive } });
+      await prisma.policy.update({ where: { id, shop: session.shop }, data: { isActive: !policy.isActive } });
     }
   }
   return json({ ok: true });
@@ -124,7 +131,7 @@ const emptyForm = () => ({
 
 export default function PoliciesPage() {
   const { policies } = useLoaderData<typeof loader>();
-  const fetcher = useFetcher();
+  const fetcher = useFetcher<typeof action>();
   const [active, setActive] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [f, setF] = useState(emptyForm());
@@ -133,7 +140,7 @@ export default function PoliciesPage() {
 
   // Close modal when submission succeeds
   useEffect(() => {
-    if (fetcher.state === "idle" && fetcher.data) {
+    if (fetcher.state === "idle" && fetcher.data?.ok) {
       setActive(false);
       setEditingId(null);
     }
@@ -203,7 +210,7 @@ export default function PoliciesPage() {
         <Layout.Section>
           {policies.length === 0 ? (
             <Banner tone="info">
-              <p>No policies yet. Create your first return policy to start automating return decisions.</p>
+              <p>No policies yet. Create your first return policy to guide your return decisions.</p>
             </Banner>
           ) : (
             policies.map((p: PolicyData, idx: number) => {
@@ -267,9 +274,9 @@ export default function PoliciesPage() {
                       <InlineStack gap="200" wrap={true}>
                         <Badge tone="attention">{`Priority ${p.priority}`}</Badge>
                         <Badge tone="info">{`⏱ ≤ ${maxDays} days`}</Badge>
-                        <Badge tone={Number(maxAmount) >= 200 ? "warning" : "success"}>{`≤ $${maxAmount}`}</Badge>
+                        <Badge tone={Number(maxAmount) >= 200 ? "warning" : "success"}>{`≤ ${maxAmount} (shop currency)`}</Badge>
                         {autoApprove ? (
-                          <Badge tone="success">⚡ Auto-approve</Badge>
+                          <Badge tone="success">Suggest approval</Badge>
                         ) : (
                           <Badge tone="critical">🔒 Manual review</Badge>
                         )}
@@ -294,14 +301,15 @@ export default function PoliciesPage() {
             <input type="hidden" name="requiresReturnLabel" value={String(f.requiresReturnLabel)} />
 
             <BlockStack gap="400">
+              {fetcher.data && "error" in fetcher.data && typeof fetcher.data.error === "string" && <Banner tone="critical">{fetcher.data.error}</Banner>}
               <FormField label="Policy Name" name="name" value={f.name} onChange={u("name")} requiredIndicator />
               <FormField label="Description" name="description" value={f.description} onChange={u("description")} multiline={2} />
               <FormField label="Priority (lower = checked first)" name="priority" type="number" value={f.priority} onChange={u("priority")} />
-              <FormField label="Max Days for Return" name="maxDays" type="number" value={f.maxDays} onChange={u("maxDays")} />
-              <FormField label="Max Amount for Auto-approve ($)" name="maxAmount" type="number" prefix="$" step={0.01} value={f.maxAmount} onChange={u("maxAmount")} />
+              <FormField label="Days from purchase" name="maxDays" type="number" value={f.maxDays} onChange={u("maxDays")} />
+              <FormField label="Item limit (shop currency)" name="maxAmount" type="number" step={0.01} value={f.maxAmount} onChange={u("maxAmount")} />
 
               <Checkbox
-                label="Auto-approve returns matching this policy"
+                label="Suggest approval for matches. You make the final decision."
                 checked={f.autoApprove}
                 onChange={u("autoApprove")}
               />

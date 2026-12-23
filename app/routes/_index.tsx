@@ -14,6 +14,7 @@ import {
 import { TitleBar } from "@shopify/app-bridge-react";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
+import { refundTotals } from "../lib/refund.server";
 import { recordReinstall } from "../lib/privacy.server";
 import { ensureReturnsWebhook } from "../lib/returns-webhook.server";
 
@@ -41,10 +42,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       decidedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
     },
   });
-  const totalRefunded = await prisma.returnRequest.aggregate({
-    where: { shop, status: "REFUNDED" },
-    _sum: { refundAmount: true },
-  });
+  const totalRefunded = await refundTotals(prisma, shop);
 
   const recentReturns = await prisma.returnRequest.findMany({
     where: { shop },
@@ -57,7 +55,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       totalReturns,
       pendingReturns,
       approvedToday,
-      totalRefunded: totalRefunded._sum.refundAmount || 0,
+      totalRefunded,
     },
     recentReturns,
   });
@@ -242,7 +240,7 @@ export default function Dashboard() {
     { label: "Total Returns", value: stats.totalReturns, icon: "📦", gradient: "linear-gradient(135deg,#2A9D8F,#10B981)", filter: "all", tone: undefined as any },
     { label: "Pending Review", value: stats.pendingReturns, icon: "⏳", gradient: "linear-gradient(135deg,#B45309,#F97316)", filter: "PENDING", tone: (stats.pendingReturns > 0 ? "warning" : "default") as any },
     { label: "Approved Today", value: stats.approvedToday, icon: "✅", gradient: "linear-gradient(135deg,#3B82F6,#06B6D4)", filter: "APPROVED", tone: undefined },
-    { label: "Total Refunded", value: `$${Number(stats.totalRefunded).toFixed(2)}`, icon: "💰", gradient: "linear-gradient(135deg,#10B981,#059669)", filter: "REFUNDED", tone: "success" },
+    { label: "Refunded by currency", value: stats.totalRefunded, icon: "💰", gradient: "linear-gradient(135deg,#10B981,#059669)", filter: "REFUNDED", tone: "success" },
   ];
 
   // ── MOBILE STACKED CARDS for Recent Returns ────────────────

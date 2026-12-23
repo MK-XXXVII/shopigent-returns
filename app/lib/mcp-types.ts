@@ -30,13 +30,21 @@ export interface McpResource {
   mimeType?: string;
 }
 
-import { CONFIRMATION_TOOL } from "./confirmation.server";
+
 
 export const RETURNS_TOOLS: McpTool[] = [
-  CONFIRMATION_TOOL,
+  {
+    name: "suggest_resolution",
+    description: "Save a private recommendation for merchant review on an active Growth or Pro plan. No customer data in the reason. Never approves, pays or contacts the customer.",
+    inputSchema: { type: "object", properties: {
+      returnId: { type: "string" }, recommendation: { type: "string", enum: ["approve", "review", "deny"] },
+      reason: { type: "string", minLength: 1, maxLength: 500 },
+    }, required: ["returnId", "recommendation", "reason"] },
+  },
+
   {
     name: "analyze_return",
-    description: "Analyze a return request against store policies and fraud signals. Returns a recommendation (approve/deny/exchange) with confidence score.",
+    description: "Explain the policy and risk evidence at submission and suggest a review draft. Merchant decides; no payments.",
     inputSchema: {
       type: "object",
       properties: {
@@ -45,42 +53,15 @@ export const RETURNS_TOOLS: McpTool[] = [
       required: ["returnId"],
     },
   },
-  {
-    name: "approve_return",
-    description: "Approve a pending return request. Optionally set refund amount, issue a return label, specify which items to refund, or issue store credit instead of a refund.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        returnId: { type: "string", description: "The return request UUID" },
-        refundAmount: { type: "number", description: "Optional override refund amount" },
-        issueLabel: { type: "boolean", description: "Whether to generate a return label" },
-        notes: { type: "string", description: "Notes about the decision" },
-        returnedItems: { type: "array", items: { type: "string" }, description: "Optional list of item IDs to refund. If omitted, all items are refunded." },
-        storeCredit: { type: "boolean", description: "If true, issue a store credit discount code instead of processing a refund" },
-      },
-      required: ["returnId"],
-    },
-  },
-  {
-    name: "deny_return",
-    description: "Deny a pending return request with a reason.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        returnId: { type: "string", description: "The return request UUID" },
-        reason: { type: "string", description: "Reason for denial" },
-      },
-      required: ["returnId", "reason"],
-    },
-  },
+
   {
     name: "check_fraud",
-    description: "Run fraud detection signals on a return request. Checks IP velocity, history patterns, amount anomalies, and custom merchant-configured fraud rules (blocked countries, max value, max returns, suspicious email domains).",
+    description: "Read the flags recorded for this return. Absence of flags is not proof of safety.",
     inputSchema: {
       type: "object",
       properties: {
         returnId: { type: "string", description: "The return request UUID" },
-        customerCountry: { type: "string", description: "Optional ISO 3166-1 alpha-2 country code of the customer (e.g. 'US', 'RU'). Used for blocked-country rule evaluation." },
+
       },
       required: ["returnId"],
     },
@@ -95,7 +76,7 @@ export const RETURNS_TOOLS: McpTool[] = [
   },
   {
     name: "get_policy_recommendation",
-    description: "Get a policy-based recommendation for a return request. Evaluates against all active policies and returns the best match.",
+    description: "Read the policy snapshot saved when the customer submitted their request.",
     inputSchema: {
       type: "object",
       properties: {

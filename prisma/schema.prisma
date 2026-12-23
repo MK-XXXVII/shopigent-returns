@@ -56,6 +56,10 @@ model ReturnRequest {
   decidedBy     String?
   decidedAt     DateTime?
   labels        Json         @default("[]")
+  policyReview  Json?
+  operationKey  String?      @unique
+  operation     String?
+  refundCurrency String?
   refundAmount  Decimal?     @db.Decimal(10, 2)
   refundId      String?
   shopifyReturnId String?
