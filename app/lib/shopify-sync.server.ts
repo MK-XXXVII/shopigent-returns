@@ -1,15 +1,20 @@
 import prisma from "./db.server";
-import { shopifyAdminQuery } from "./shopify-admin.server";
+import { offlineRead } from "./offline-read.server";
 
 // A return lifecycle is not a payment ledger. Only sync a previously linked return.
 export async function syncReturnFromShopify(shop: string, shopifyReturnId: string | null, id: string) {
   if (!shopifyReturnId) return null;
   const row = await prisma.returnRequest.findFirst({ where: { shop, id, shopifyReturnId } });
   if (!row || row.operation || row.operationKey || !["PENDING", "APPROVED", "SHIPPED"].includes(row.status)) return null;
-  const session = await prisma.session.findFirst({ where: { shop, isOnline: false } });
-  if (!session?.accessToken) return null;
-  const result = await shopifyAdminQuery(shop, session.accessToken,
-    `query LinkedReturn($id: ID!) { return(id: $id) { id status order { id } } }`, { id: shopifyReturnId });
+  const version = process.env.SHOPIFY_API_VERSION || "2026-07";
+  const query = `query LinkedReturn($id: ID!) { return(id: $id) { id status order { id } } }`;
+  const read = await offlineRead(shop, access => fetch(`https://${shop}/admin/api/${version}/graphql.json`, {
+    method: "POST", redirect: "error", cache: "no-store",
+    headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": access },
+    body: JSON.stringify({ query, variables: { id: shopifyReturnId } }),
+  })).catch(() => null);
+  if (!read?.response.ok) return null;
+  const result = await read.response.json();
   const linked = result.data?.return;
   const orderId = row.orderId.startsWith("gid://") ? row.orderId : `gid://shopify/Order/${row.orderId}`;
   if (result.errors?.length || linked?.id !== shopifyReturnId || linked.order?.id !== orderId) return null;

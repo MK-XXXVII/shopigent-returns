@@ -1,8 +1,4 @@
-// Shopify Admin API helper with automatic token refresh
-// Handles expiring offline access tokens by refreshing via OAuth
-
-import prisma from "./db.server";
-
+import { offlineRead } from "./offline-read.server";
 
 const API_VERSION = process.env.SHOPIFY_API_VERSION || "2026-07";
 
@@ -29,98 +25,14 @@ export async function shopifyAdminQuery(
   }
 
   const response = await fetch(url, {
-    method: "POST",
+    method: "POST", redirect: "error",
     headers,
     body: JSON.stringify({ query, variables }),
   });
 
-  if (response.status === 401) {
-    // Token expired — attempt refresh
-    const refreshed = await tryRefreshToken(shop);
-    if (refreshed) {
-      // Retry with new token
-      const retryResp = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Shopify-Access-Token": refreshed,
-        },
-        body: JSON.stringify({ query, variables }),
-      });
-      if (!retryResp.ok) throw new Error("Shopify request failed");
-      return retryResp.json();
-    }
-    // If refresh also failed, throw
-    throw new Error(`Shopify API token expired and refresh failed for ${shop}`);
-  }
-
+  // Embedded Admin operations must not silently switch identity or replay writes.
   if (!response.ok) throw new Error("Shopify request failed");
   return response.json();
-}
-
-// Refresh an expired offline access token using the stored refresh token
-export async function tryRefreshToken(shop: string): Promise<string | null> {
-  const session = await prisma.session.findFirst({
-    where: { shop, isOnline: false },
-  });
-
-  if (!session?.refreshToken || !session?.accessToken) {
-    console.log(`[shopify] No refresh token available for ${shop}`);
-    return null;
-  }
-
-  const apiKey = process.env.SHOPIFY_API_KEY;
-  const apiSecret = process.env.SHOPIFY_API_SECRET;
-
-  if (!apiKey || !apiSecret) {
-    console.log(`[shopify] Missing SHOPIFY_API_KEY or SHOPIFY_API_SECRET`);
-    return null;
-  }
-
-  try {
-    const response = await fetch(
-      `https://${shop}/admin/oauth/access_token`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          Accept: "application/json",
-        },
-        body: new URLSearchParams({
-          client_id: apiKey,
-          client_secret: apiSecret,
-          grant_type: "refresh_token",
-          refresh_token: session.refreshToken,
-        }).toString(),
-      }
-    );
-
-    if (!response.ok) {
-      const text = await response.text();
-      console.log(`[shopify] Token refresh failed for ${shop}: ${text}`);
-      return null;
-    }
-
-    const data = await response.json();
-
-    // Update session with new tokens
-    await prisma.session.update({
-      where: { id: session.id },
-      data: {
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token || session.refreshToken,
-        expires: data.expires_in
-          ? new Date(Date.now() + data.expires_in * 1000)
-          : undefined,
-      },
-    });
-
-    console.log(`[shopify] Token refreshed successfully for ${shop}`);
-    return data.access_token;
-  } catch (err: any) {
-    console.log(`[shopify] Token refresh error for ${shop}: ${err.message}`);
-    return null;
-  }
 }
 
 // Do not treat upstream failures as an empty order history, including after a retry.
@@ -135,23 +47,15 @@ async function readOrderResponse(response: Response) {
 }
 
 // Look up a customer's orders by email using REST orders endpoint
-export async function getOrdersByEmail(shop: string, accessToken: string, email: string) {
+export async function getOrdersByEmail(shop: string, email: string) {
   const url = `https://${shop}/admin/api/${API_VERSION}/orders.json?email=${encodeURIComponent(email)}&status=any&limit=50`;
-  const response = await fetch(url, {
-    headers: { "X-Shopify-Access-Token": accessToken },
-  });
-  if (response.status === 401) {
-    const refreshed = await tryRefreshToken(shop);
-    if (refreshed) {
-      const retryResp = await fetch(url, {
-        headers: { "X-Shopify-Access-Token": refreshed },
-      });
-      return readOrderResponse(retryResp);
-    }
-  }
-  return readOrderResponse(response);
+  const { response, accessToken } = await offlineRead(shop, access => fetch(url, {
+    redirect: "error", cache: "no-store", headers: { "X-Shopify-Access-Token": access },
+  }));
+  const { orders } = await readOrderResponse(response);
+  // Server-only: downstream reads in this action must use the credential that actually worked.
+  return { orders, accessToken };
 }
-
 
 // Create a store credit discount code for a customer
 export async function createStoreCredit(

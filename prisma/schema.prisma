@@ -27,6 +27,8 @@ model Session {
   accessToken     String?
   refreshToken    String?
   refreshTokenExpires DateTime?
+  refreshClaim        String?
+  refreshClaimUntil   DateTime?
   userId          BigInt?
   firstName       String?
   lastName        String?

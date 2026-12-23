@@ -3,13 +3,12 @@ import { Prisma, ReturnStatus } from "@prisma/client";
 import { z } from "zod";
 import { readReview, agentSuggestion } from "./return-policy.server";
 import { isToolAllowed } from "./plans.server";
-import { currentPlan } from "./subscription.server";
+import { offlinePlan } from "./subscription.server";
 import { reasons } from "./portal-orders.server";
 import { RETURNS_TOOLS } from "./mcp-types";
 
 async function agentTier(shop: string) {
-  const session = await prisma.session.findFirst({ where: { shop, isOnline: false }, select: { accessToken: true } });
-  return (await currentPlan(shop, session?.accessToken)).tier;
+  return (await offlinePlan(shop)).tier;
 }
 
 function jsonRpcError(id: string | number, code: number, message: string) {

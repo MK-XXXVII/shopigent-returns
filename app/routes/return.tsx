@@ -61,7 +61,7 @@ async function handlePortal(request: Request) {
 
   // Get the store's offline session
   const session = await prisma.session.findFirst({
-    where: { shop, isOnline: false },
+    where: { shop, isOnline: false }, select: { accessToken: true },
   });
 
   if (!session?.accessToken) {
@@ -96,10 +96,10 @@ async function handlePortal(request: Request) {
     const headers = new Headers();
     if (token) headers.set("Set-Cookie", sessionCookie(token));
     try {
-      const orderResult = await getOrdersByEmail(shop, session.accessToken, email);
+      const orderResult = await getOrdersByEmail(shop, email);
       const allOrders = portalOrders(orderResult.orders, email, true);
       const [orders, plan, preferences] = await Promise.all([
-        displayOrders(allOrders, shop, session.accessToken), currentPlan(shop, session.accessToken),
+        displayOrders(allOrders, shop, orderResult.accessToken), currentPlan(shop, orderResult.accessToken),
         prisma.shop.findUnique({ where: { shop }, select: { exchangeRequests: true } }),
       ]);
 
@@ -123,7 +123,7 @@ async function handlePortal(request: Request) {
     }
     const customerEmail = identity.email;
     const { reason } = selection;
-    const lookup = await getOrdersByEmail(shop, session.accessToken, customerEmail).catch(() => null);
+    const lookup = await getOrdersByEmail(shop, customerEmail).catch(() => null);
     if (!lookup) {
       return json({ error: "Unable to check your orders right now. Please try again later." }, { status: 503 });
     }
@@ -139,17 +139,17 @@ async function handlePortal(request: Request) {
         (!browsing && (variants.length !== 1 || typeof variants[0] !== "string"))) return unavailable();
       const preferences = await prisma.shop.findUnique({ where: { shop }, select: { exchangeRequests: true } });
       if (preferences?.exchangeRequests === false) return unavailable();
-      if (browsing && (await currentPlan(shop, session.accessToken)).tier === "free") return unavailable();
-      const options = await exchangeOptions(shop, session.accessToken, order.orderId, order.items, order.currency).catch(() => null);
+      if (browsing && (await currentPlan(shop, lookup.accessToken)).tier === "free") return unavailable();
+      const options = await exchangeOptions(shop, lookup.accessToken, order.orderId, order.items, order.currency).catch(() => null);
       if (!options?.choices.length) return unavailable();
       if (browsing) return json({ choices: options.choices, currency: options.currency, from: options.from });
-      const quote = await quoteExchange(shop, session.accessToken, options, String(variants[0])).catch(() => null);
+      const quote = await quoteExchange(shop, lookup.accessToken, options, String(variants[0])).catch(() => null);
       if (!quote) return unavailable();
       order.exchange = quote;
     }
     let created;
     try {
-      created = await reservePortalReturns(prisma, identity, reason, resolved, session.accessToken);
+      created = await reservePortalReturns(prisma, identity, reason, resolved, lookup.accessToken);
     } catch {
       console.error("[portal] Unable to reserve return batch");
       return json({ error: "Unable to save your request right now. Please try again later." }, { status: 503 });
