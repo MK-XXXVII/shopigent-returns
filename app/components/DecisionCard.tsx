@@ -41,7 +41,7 @@ export function AdviceBody({ advice }: { advice: Advice }) {
   </BlockStack>;
 }
 
-export function DecisionCard({ revision, disabled }: { revision: string; disabled: boolean }) {
+export function DecisionCard({ revision, disabled, caseId }: { revision: string; disabled: boolean; caseId?: string }) {
   const fetcher = useFetcher<{ advice?: Advice; error?: string }>();
   const loading = fetcher.state !== "idle";
   const result = loading ? undefined : fetcher.data;
@@ -55,7 +55,7 @@ export function DecisionCard({ revision, disabled }: { revision: string; disable
     {result?.error && <Banner tone="warning">{result.error}</Banner>}
     {advice && (advice.revision === revision ? <AdviceBody advice={advice} /> : <Banner tone="warning">Refresh this case before reviewing.</Banner>)}
     <InlineStack><Button disabled={disabled || loading} loading={loading} onClick={() =>
-      fetcher.submit({ _action: "preview_resolution" }, { method: "post" })}>
+      fetcher.submit({ _action: "preview_resolution" }, { method: "post", action: caseId ? `/returns/${encodeURIComponent(caseId)}` : undefined })}>
       {advice ? "Recheck and reset drafts" : "Suggest next step"}
     </Button></InlineStack>
   </BlockStack></Card>;

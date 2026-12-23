@@ -1,0 +1,93 @@
+/* Keep dashboard layout independent of Polaris internals and embedded frame width. */
+.sg-home {
+  --sg-brand: #452b60;
+  --sg-accent: #269982;
+  --sg-line: #dedce2;
+  overflow-wrap: anywhere;
+  padding-bottom: 24px;
+  container-type: inline-size;
+}
+.sg-home a { color: #4a2d68; font-weight: 550; text-underline-offset: 3px; }
+.sg-home a:hover { text-decoration-thickness: 2px; }
+.sg-home :is(a, button):focus-visible { outline: 3px solid #006ec5; outline-offset: 3px; }
+.sg-home .sg-next, .sg-home .sg-feed {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.sg-home .sg-feed { padding-top: 12px; border-top: 1px solid var(--sg-line); }
+.sg-home .sg-product, .sg-home .sg-row {
+  display: grid;
+  align-items: center;
+  gap: 12px;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.sg-home .sg-next > :first-child, .sg-home .sg-feed > .sg-product { flex: 1 1 270px; min-width: 0; }
+.sg-home .sg-cta {
+  background: var(--sg-brand);
+  color: white;
+  border-radius: 9px;
+  padding: 11px 16px;
+  text-decoration: none;
+  text-align: center;
+}
+.sg-home .sg-cta:hover { background: #35204b; }
+.sg-home .sg-row {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  padding: 12px 0 0;
+  text-decoration: none;
+  border-top: 1px solid var(--sg-line);
+}
+.sg-home .sg-row:hover strong { text-decoration: underline; }
+.sg-home .sg-mark, .sg-home .sg-step {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 10px;
+  background: #f3eff8;
+  color: var(--sg-brand);
+}
+.sg-home .sg-mark svg { fill: currentColor; color: var(--sg-brand); }
+.sg-home .sg-metrics .sg-mark { background: #e6f6f2; }
+.sg-home .sg-metrics .sg-mark svg { color: #156953; }
+.sg-home .sg-muted { display: block; color: #58565f; font-weight: 400; }
+.sg-home .sg-agents, .sg-home .sg-metrics { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.sg-home .sg-agent {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 14px;
+  border: 1px solid var(--sg-line);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px #2214310d;
+  background: white;
+  color: var(--sg-brand);
+  font: inherit;
+  text-align: start;
+  text-decoration: none;
+  cursor: pointer;
+}
+.sg-home .sg-agent:disabled { background: #f8f8f8; cursor: default; color: #56535a; }
+.sg-home .sg-agent:not(:disabled):hover, .sg-home .sg-agent[aria-expanded=true] { border-color: var(--sg-brand); }
+.sg-home .sg-agent[aria-expanded=true] { background: #faf8fd; box-shadow: inset 0 0 0 1px var(--sg-brand); }
+.sg-home .sg-agent-header { display: flex; width: 100%; gap: 8px; align-items: center; flex-wrap: wrap; }
+.sg-home .sg-arrow { margin-inline-start: auto; }
+.sg-home .sg-agent[aria-expanded=true] .sg-arrow { transform: rotate(180deg); }
+.sg-home .sg-trend { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; }
+.sg-home .sg-trend > div { display: flex; flex-direction: column; justify-content: end; align-items: center; gap: 4px; font-size: 12px; }
+.sg-home .sg-bar { width: min(100%, 22px); border-radius: 4px 4px 0 0; background: var(--sg-accent); }
+@container (min-width: 740px) {
+  .sg-home .sg-agents, .sg-home .sg-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (max-width: 460px) {
+  .sg-home .sg-cta { width: 100%; }
+  .sg-home .sg-agent { gap: 4px; padding: 11px 14px; }
+}
+
+@media (max-width: 489px) {
+  .sg-home :is(section[aria-label="AI Command Center"], footer) { padding-inline: 16px; }
+}

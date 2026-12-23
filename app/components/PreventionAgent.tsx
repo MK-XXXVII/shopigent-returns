@@ -80,7 +80,7 @@ export function PreventionAgent() {
     <Card><BlockStack gap="200">
       <InlineStack align="space-between" gap="200" blockAlign="center">
         <InlineStack gap="200" blockAlign="center"><Text as="h2" variant="headingMd">Prevention Agent</Text><Badge>Pro</Badge></InlineStack>
-        <Button loading={loading} onClick={() => fetcher.submit({ _action: "prevention" }, { method: "post" })}>
+        <Button loading={loading} onClick={() => fetcher.submit({ _action: "prevention" }, { method: "post", action: "/analytics" })}>
           {result?.report ? "Refresh analysis" : "Analyse requests"}
         </Button>
       </InlineStack>
