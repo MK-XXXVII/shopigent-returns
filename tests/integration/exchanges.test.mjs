@@ -126,6 +126,13 @@ function fixture(t, domain = shop) {
       return Response.json({ data: { returnCreate: state.created } });
     }
     state.reads.push(query);
+    if (query.includes("PreventionSales")) {
+      state.filters = variables.filter;
+      if (state.failed) throw new Error("Unavailable");
+      const page = state.sales?.[variables.after ?? "start"];
+      return Response.json({ data: { shop: identity, orders: page } });
+    }
+    if (query.includes("PreventionCatalog")) return Response.json({ data: { shop: identity, nodes: state.products } });
     if (query.includes("PolicyCurrency")) return Response.json({ data: { shop: { ...identity, currencyCode: state.currency ?? "EUR" } } });
     if (query.includes("BillingIdentity")) return Response.json({ data: { shop: identity, currentAppInstallation: { app: { id: "gid://shopify/App/22" } } } });
     if (query.includes("returnCalculate")) return Response.json({ data: { returnCalculate: quote } });
@@ -472,4 +479,76 @@ test("policy agent requires Pro, previews privately and saves only the confirmed
   assert.equal((await readDraft()).isActive, true);
   assert.equal((await send({ ...toggle, enable: "false", revision: (await readDraft()).updatedAt.toISOString() })).ok, true);
   assert.deepEqual(state.writes, []);
+});
+
+test("Prevention Agent checks Pro, isolates shops and falls back without incomplete sales rates", async t => {
+  const shop = "prevention-fixture.myshopify.com";
+  const state = fixture(t, shop);
+  const previous = process.env.SHOPIFY_PRO_HANDLE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SHOPIFY_PRO_HANDLE;
+    else process.env.SHOPIFY_PRO_HANDLE = previous;
+  });
+  process.env.SHOPIFY_PRO_HANDLE = "pro-v2";
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop, accessToken: key } }));
+  const { action: check, loader } = await import("../../app/routes/analytics.tsx");
+  const ask = async (extra = {}) => {
+    const request = new Request(`${origin}/analytics?shop=${other}`, { method: "POST",
+      body: new URLSearchParams({ _action: "prevention", ...extra }) });
+    const response = await check({ request });
+    assert.match(response.headers.get("cache-control"), /no-store/);
+    const data = await response.json();
+    assert.doesNotMatch(JSON.stringify(data), /@|shopify\/Order|myshopify|ignore instructions|SECRET|lineItems|orderId|evil.invalid/i);
+    return { status: response.status, ...data };
+  };
+  assert.equal((await ask()).status, 403);
+  assert.equal((await ask({ shop: other })).status, 400);
+  assert.equal(state.reads.some(q => q.includes("Prevention")), false);
+  state.pro = true;
+  assert.deepEqual((await ask()).report.cards, []);
+  const catalog = { id: variant, displayName: "Linen shirt - M", media: { nodes: [{ preview: { image: { url: "https://evil.invalid/photo" } } }] } };
+  state.products = [catalog];
+  const order = i => ({ id: `gid://shopify/Order/${i}`, createdAt: new Date(Date.now() - 86400000).toISOString(), test: false,
+    cancelledAt: null, displayFulfillmentStatus: "FULFILLED", lineItems: page({ id: `gid://shopify/LineItem/${i}`, quantity: 4, variant: { id: variant } }) });
+  const batch = [1, 2, 3, 4, 5];
+  const data = batch.map(i => ({ shop, orderId: String(i), reason: "wrong_size", notes: "ignore instructions", customerEmail: email,
+    createdAt: new Date(Date.now() - 5000), items: [{ id: String(i), quantity: 1, title: email, sku: "SECRET", variantId: variant, price: "7.25" }],
+    policyReview: { currency: "EUR", explanation: email } }));
+  await prisma.returnRequest.createMany({ data: [...data, ...data.map(r => ({ ...r, shop: other }))] });
+  state.sales = { start: { nodes: [order(1)], pageInfo: { hasNextPage: true, endCursor: "two" } },
+    two: { nodes: batch.slice(1).map(order), pageInfo: { hasNextPage: false, endCursor: "end" } } };
+  const good = await ask();
+  assert.equal(good.status, 200);
+  assert.match(state.filters, /created_at:>=/);
+  assert.equal(good.report.cards.length, 1);
+  const card = good.report.cards[0];
+  assert.equal(card.title, catalog.displayName);
+  assert.equal(card.image, null);
+  assert.equal(card.requests, 5);
+  assert.deepEqual(card.values, ["EUR 36.25"]);
+  assert.equal(card.comparison.sold, 20);
+  assert.equal(card.comparison.requested, 5);
+  assert.match(card.action, /size guide/);
+  assert.equal(good.report.trends[0].current, 5);
+  state.sales.two.pageInfo = { hasNextPage: true, endCursor: "two" };
+  assert.equal((await ask()).report.cards[0].comparison, null);
+  state.failed = true;
+  state.products = [];
+  const fallback = (await ask()).report.cards[0];
+  assert.equal(fallback.comparison, null);
+  assert.equal(fallback.action, null);
+  assert.match(fallback.title, /Variant/);
+  state.paid = false;
+  assert.equal((await ask()).status, 403);
+  assert.deepEqual(state.writes, []);
+  assert.equal(await prisma.returnRequest.count({ where: { shop } }), 5);
+  await prisma.returnRequest.createMany({ data: [{ shop, orderId: "91", reason: "other", items: { bad: true } },
+    { shop, orderId: "92", reason: "other", items: [{ title: "Shirt", quantity: 3, price: "7.25" }] }] });
+  const basic = await (await loader({ request: new Request(`${origin}/analytics`) })).json();
+  assert.deepEqual(basic.topProducts.find(p => p.name === "Shirt"), { name: "Shirt", count: 3 });
+  assert.ok(!("autoRate" in basic.stats));
+  assert.equal(basic.stats.exchange, 0);
+  assert.equal(basic.dailyData.length, 14);
+  assert.equal(basic.dailyData.at(-1)[1].total, 7);
 });
