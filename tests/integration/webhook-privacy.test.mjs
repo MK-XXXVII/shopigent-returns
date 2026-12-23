@@ -207,9 +207,10 @@ test("subscription events reconcile by subscription and time, never default to a
 test("shop redaction removes all tenant state, including receipts, and can be repeated", async () => {
   assert.equal((await deliver("app/uninstalled", uninstall)).status, 200);
   assert.equal((await deliver("customers/data_request", access)).status, 200);
+  await prisma.portalUsage.create({ data: { shop, submittedAt: new Date(), units: 3 } });
   for (let attempt = 0; attempt < 2; attempt++) assert.equal((await deliver("shop/redact", tenantData)).status, 200);
   for (const table of [prisma.shop, prisma.policy, prisma.session, prisma.privacyRequest, prisma.webhookReceipt,
-    prisma.portalChallenge, prisma.portalSession, prisma.otpCode, prisma.returnRequest]) {
+    prisma.portalChallenge, prisma.portalSession, prisma.otpCode, prisma.portalUsage, prisma.returnRequest]) {
     assert.equal(await table.count({ where: { shop } }), 0);
   }
   assert.ok(await prisma.returnRequest.count({ where: { shop: other } }));

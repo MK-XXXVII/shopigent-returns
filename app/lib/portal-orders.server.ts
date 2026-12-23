@@ -61,7 +61,7 @@ export function portalOrders(orders: unknown[], email: string) {
   });
 }
 
-const reasons = [
+export const reasons = [
   "wrong_size", "defective", "wrong_item", "not_as_described",
   "color_style", "changed_mind", "duplicate", "other",
 ] as const;

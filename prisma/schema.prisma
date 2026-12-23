@@ -75,6 +75,16 @@ model ReturnRequest {
   @@index([shop, createdAt])
 }
 
+// Aggregate units only. No return, customer, order or subscription identifiers.
+model PortalUsage {
+  id          Int      @id @default(autoincrement())
+  shop        String
+  submittedAt DateTime
+  units       Int
+
+  @@index([shop, submittedAt])
+}
+
 model Policy {
   id          String   @id @default(uuid())
   shop        String

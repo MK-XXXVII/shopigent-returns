@@ -33,3 +33,7 @@ test("offline expiry stays enabled with refresh fields in the generated Prisma c
     assert.equal(field.isRequired, false);
   }
 });
+
+test("Shopify hosted pricing is not shadowed by stale manual Billing API plans", () => {
+  assert.equal(/billing:\s*\{|BillingInterval/.test(read("app/shopify.server.ts")), false);
+});

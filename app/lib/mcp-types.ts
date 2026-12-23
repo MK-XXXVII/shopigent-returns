@@ -34,6 +34,11 @@ export interface McpResource {
 
 export const RETURNS_TOOLS: McpTool[] = [
   {
+    name: "prevention_signals",
+    description: "Pro: rank standard return reasons in the past 30 days. Counts only; suggest what to investigate, not automatic changes.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
     name: "suggest_resolution",
     description: "Save a private recommendation for merchant review on an active Growth or Pro plan. No customer data in the reason. Never approves, pays or contacts the customer.",
     inputSchema: { type: "object", properties: {

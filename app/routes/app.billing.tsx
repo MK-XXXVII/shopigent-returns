@@ -1,194 +1,63 @@
-import type { ActionFunctionArgs, LoaderFunctionArgs } from "@remix-run/node";
-import { json } from "@remix-run/node";
-import { useFetcher, useLoaderData } from "@remix-run/react";
-import {
-  Page,
-  Text,
-  Card,
-  BlockStack,
-  InlineStack,
-  Badge,
-  Button,
-  Banner,
-} from "@shopify/polaris";
-import { TitleBar, useAppBridge } from "@shopify/app-bridge-react";
-import { useEffect } from "react";
-import { authenticate } from "../shopify.server";
+import { json, type ActionFunctionArgs, type LoaderFunctionArgs } from "@remix-run/node";
+import { useLoaderData } from "@remix-run/react";
+import { Page, Card, Banner, Text, BlockStack, InlineStack, Badge, ProgressBar } from "@shopify/polaris";
+import { TitleBar } from "@shopify/app-bridge-react";
+import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
-
-const PLANS = [
-  {
-    key: "free", name: "Free", price: 0,
-    tagline: "AI-powered return management essentials.",
-    features: [
-      "10 returns/month",
-      "Basic policy engine",
-      "Customer return portal",
-      "MCP read-only access",
-      "Email support",
-    ],
-  },
-  {
-    key: "growth", name: "Growth", price: 9.99, highlight: true, badge: "Most popular",
-    tagline: "Automate returns with AI agents.",
-    features: [
-      "Unlimited returns",
-      "Auto-approve policies",
-      "Fraud detection",
-      "Full MCP access (read + write)",
-      "Refund execution",
-      "Email notifications",
-      "Analytics dashboard",
-      "7-day free trial",
-    ],
-  },
-  {
-    key: "pro", name: "Pro", price: 29, badge: "Best value",
-    tagline: "Everything automated — labels, exchanges, SMS.",
-    features: [
-      "Everything in Growth",
-      "Label generation (SendCloud/Shippo/EasyPost)",
-      "Exchange workflow",
-      "SMS alerts",
-      "Advanced fraud detection",
-      "Full analytics + export",
-      "Priority support",
-      "7-day free trial",
-    ],
-  },
-] as const;
+import { currentPlan, hostedPricing } from "../lib/subscription.server";
+import { usageFor } from "../lib/usage.server";
+import { labels } from "../lib/plan-catalog";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const { session } = await authenticate.admin(request);
-  const shop = await prisma.shop.upsert({
-    where: { shop: session.shop },
-    update: {},
-    create: { shop: session.shop, id: session.shop },
-  });
-  return { currentPlan: shop.planName, planStatus: shop.planStatus };
+  const { session } = await shopify.authenticate.admin(request);
+  const plan = await currentPlan(session.shop, session.accessToken);
+  const usage = await usageFor(prisma, session.shop, plan);
+  return json({ plan, usage, pricingUrl: hostedPricing(session.shop) }, { headers: { "Cache-Control": "private, no-store" } });
 };
 
+// A stale client can no longer self-assign a trial. Shopify owns all plan changes.
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { session } = await authenticate.admin(request);
-  const formData = await request.formData();
-  const planKey = String(formData.get("planKey"));
-  const plan = PLANS.find((p) => p.key === planKey);
-  if (!plan) return json({ ok: false as const, error: "Unknown plan" });
-
-  const appHandle = process.env.SHOPIFY_APP_HANDLE || "shopigent-returns";
-  const shopName = session.shop.replace(/\.myshopify\.com$/, "");
-  const pricingUrl = `https://admin.shopify.com/store/${shopName}/charges/${appHandle}/pricing_plans`;
-
-  // Optimistic update — webhook reconciles later.
-  // Match the approved shopigent app: set "trialing" until Shopify confirms.
-  await prisma.shop.upsert({
-    where: { shop: session.shop },
-    update: { planName: planKey, planStatus: "trialing" },
-    create: { shop: session.shop, id: session.shop, planName: planKey, planStatus: "trialing" },
-  }).catch(() => {});
-
-  return json({ ok: true as const, redirectUrl: pricingUrl });
+  await shopify.authenticate.admin(request);
+  return json({ error: "Manage your plan in Shopify." }, { status: 405, headers: { Allow: "GET" } });
 };
 
+const utc = (iso: string) => new Date(iso).toISOString().slice(0, 16).replace("T", " ") + " UTC";
 export default function BillingPage() {
-  const { currentPlan } = useLoaderData<typeof loader>();
-  const fetcher = useFetcher<typeof action>();
-  const shopify = useAppBridge();
-
-  const choosePlan = (planKey: string) => fetcher.submit({ planKey }, { method: "POST" });
-
-  // After a successful plan change, navigate to the Shopify pricing page the
-  // SAFE way. `window.top.location.href` to an external admin URL throws inside
-  // the embedded iframe and surfaces the root ErrorBoundary ("Unexpected Server
-  // Error") even though the DB plan already updated. App Bridge's redirect is
-  // the correct mechanism; if it's not available we fall back gracefully.
-  useEffect(() => {
-    if (fetcher.data?.ok === true && fetcher.data.redirectUrl) {
-      try {
-        (shopify as any)?.redirect?.({ path: fetcher.data.redirectUrl });
-      } catch {
-        // Fallback: plain navigation as a last resort
-        window.location.assign(fetcher.data.redirectUrl);
-      }
-    }
-  }, [fetcher.data, shopify]);
-
-  return (
-    <Page>
-      <TitleBar title="Billing" />
-      {fetcher.data?.ok === false && (
-        <Banner tone="critical">
-          <Text as="p" variant="bodyMd">Billing error: {fetcher.data.error}</Text>
-        </Banner>
-      )}
-      {fetcher.data?.ok === true && (
-        <Banner tone="success">
-          <Text as="p" variant="bodyMd">Plan updated! Opening Shopify billing…</Text>
-        </Banner>
-      )}
-      <BlockStack gap="400">
-        <Text as="h2" variant="headingLg">Choose your plan</Text>
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
-            gap: "16px",
-            alignItems: "stretch",
-          }}
-        >
-          {PLANS.map((plan) => {
-            const isCurrent = currentPlan === plan.key;
-            const isPopular = (plan as any).highlight;
-            return (
-              <Card key={plan.key}>
-                <BlockStack gap="400">
-                  <BlockStack gap="300">
-                    <InlineStack align="space-between" blockAlign="center" wrap={false}>
-                      <Text as="h2" variant="headingLg">{plan.name}</Text>
-                      {(plan as any).badge && (
-                        <Badge tone={isPopular ? "success" : "info"}>{(plan as any).badge}</Badge>
-                      )}
-                    </InlineStack>
-                    {isCurrent && <Badge tone="success">Current plan</Badge>}
-                    <Text as="p" variant="bodySm" tone="subdued">{(plan as any).tagline}</Text>
-                    <InlineStack gap="100" blockAlign="baseline">
-                      <Text as="p" variant="heading2xl">
-                        {plan.price === 0 ? "Free" : `$${plan.price}`}
-                      </Text>
-                      {plan.price > 0 && (
-                        <Text as="span" variant="bodyMd" tone="subdued">/month</Text>
-                      )}
-                    </InlineStack>
-                    <BlockStack gap="200">
-                      {plan.features.map((f) => (
-                        <InlineStack key={f} gap="150" align="start" blockAlign="start">
-                          <span style={{ color: "#2c6ecb", fontWeight: 700, lineHeight: "20px" }}>✓</span>
-                          <Text as="p" variant="bodySm">{f}</Text>
-                        </InlineStack>
-                      ))}
-                    </BlockStack>
-                  </BlockStack>
-                  <Button
-                    variant={isPopular ? "primary" : "secondary"}
-                    disabled={isCurrent}
-                    loading={fetcher.state !== "idle"}
-                    onClick={() => choosePlan(plan.key)}
-                    fullWidth
-                    size="large"
-                  >
-                    {isCurrent ? "Current plan" : plan.price === 0 ? "Get started" : "Choose plan"}
-                  </Button>
-                </BlockStack>
-              </Card>
-            );
-          })}
-        </div>
-        <Banner tone="info">
-          <Text as="p" variant="bodyMd">
-            Paid plans include a 7-day free trial. You can upgrade, downgrade, or cancel anytime.
-          </Text>
-        </Banner>
-      </BlockStack>
-    </Page>
-  );
+  const { plan, usage, pricingUrl } = useLoaderData<typeof loader>();
+  const unknown = plan.state === "unverified";
+  return <Page title="Plan and usage" narrowWidth>
+    <TitleBar title="Billing" />
+    <BlockStack gap="400">
+      {unknown && <Banner tone="warning" title="Subscription not verified">
+        We could not verify your plan with Shopify. Free limits apply temporarily. Your subscription has not been changed.
+      </Banner>}
+      <Card><BlockStack gap="300">
+        <InlineStack align="space-between" gap="200">
+          <Text as="h2" variant="headingMd">{unknown ? "Current access" : labels[plan.tier]}</Text>
+          <Badge>{unknown ? "Limited" : plan.state === "trial" ? "Trial" : "Active"}</Badge>
+        </InlineStack>
+        {!unknown && <Text as="p">{plan.cents ? `Base price: US$${(plan.cents / 100).toFixed(2)} every 30 days, before discounts and taxes.` : "No subscription fee."}</Text>}
+        {plan.trialEnd && <Text as="p">Trial ends {utc(plan.trialEnd)}.</Text>}
+        {plan.cancelling ? <Text as="p">Cancellation scheduled for {utc(plan.trialEnd ?? plan.end)}.</Text> :
+          plan.next && <Text as="p">Next plan: {labels[plan.next]} at the end of this period.</Text>}
+        {pricingUrl && <a target="_top" href={pricingUrl}>Compare prices or change your plan in Shopify</a>}
+        <Text as="p" tone="subdued">Shopify shows the final terms before you confirm. Opening the page does not change your plan.</Text>
+      </BlockStack></Card>
+      <Card><BlockStack gap="300">
+        <Text as="h2" variant="headingMd">New portal requests</Text>
+        <Text as="p" variant="headingLg">{usage.used} {plan.limit === null ? "submitted · no request limit" : `of ${plan.limit} used`}</Text>
+        {plan.limit !== null && <ProgressBar progress={Math.min(100, 100 * usage.used / plan.limit)} tone={usage.warning ? "critical" : "primary"} />}
+        <Text as="p">{utc(plan.start)} – {utc(plan.end)}</Text>
+        {usage.warning && <Banner tone="warning">{usage.remaining === 0 ? "New portal requests are paused. Help customers directly until the limit resets or your plan changes." : `${usage.remaining} requests left in this period.`}</Banner>}
+        <Text as="p">One request per submitted order, regardless of item count. Edits and agent advice do not count again. No automatic upgrades or extra usage charges.</Text>
+        <Text as="p">You can always finish existing returns, including refunds and payment checks.</Text>
+      </BlockStack></Card>
+      <Card><BlockStack gap="200">
+        <Text as="h2" variant="headingMd">AI agent access</Text>
+        <Text as="p">All plans include read-only policy and return analysis through MCP.</Text>
+        <Text as="p">Pro adds a 30-day breakdown of standard return reasons to help agents identify recurring issues.</Text>
+        <Text as="p">Growth and Pro agents can save recommendations for review. Only you can approve a return or issue a refund.</Text>
+      </BlockStack></Card>
+    </BlockStack>
+  </Page>;
 }

@@ -14,6 +14,8 @@ import {
 import { TitleBar } from "@shopify/app-bridge-react";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
+import { currentPlan } from "../lib/subscription.server";
+import { usageFor } from "../lib/usage.server";
 import { refundQueue } from "../lib/refund-recovery.server";
 import { refundLabel } from "../lib/refund-status";
 import { refundTotals } from "../lib/refund.server";
@@ -44,7 +46,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       decidedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
     },
   });
-  const [totalRefunded, queue] = await Promise.all([
+  const [plan, totalRefunded, queue] = await Promise.all([
+    currentPlan(shop, session.accessToken),
     refundTotals(prisma, shop), refundQueue(prisma, shop, new URL(request.url).searchParams.get("refundPage")),
   ]);
 
@@ -62,8 +65,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       approvedToday,
       totalRefunded,
     },
-    recentReturns, queue,
-  });
+    recentReturns, queue, usage: await usageFor(prisma, shop, plan), unverified: plan.state === "unverified",
+  }, { headers: { "Cache-Control": "private, no-store" } });
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -174,7 +177,7 @@ function TrendChart({ counts }: { counts: { label: string; value: number }[] }) 
 }
 
 export default function Dashboard() {
-  const { stats, recentReturns, queue } = useLoaderData<typeof loader>();
+  const { stats, recentReturns, queue, usage, unverified } = useLoaderData<typeof loader>();
   const [params, setParams] = useSearchParams();
   const showRefunds = (page: number) => {
     const next = new URLSearchParams(params);
@@ -337,6 +340,13 @@ export default function Dashboard() {
         <Layout.Section>
           <div className="dash-page-content">
           <BlockStack gap="400">
+            {(usage.warning || unverified) && <Banner tone="warning" title={unverified ? "Check your subscription" : "Portal usage"}>
+              <BlockStack gap="200">
+                {unverified && <Text as="p">We could not verify your subscription. Free limits apply temporarily.</Text>}
+                <Text as="p">{usage.remaining === 0 ? "New portal requests are paused. Help customers directly." : `${usage.remaining} new requests left in this period.`} Existing returns can still be completed.</Text>
+                <Link to="/app/billing">View plan and usage</Link>
+              </BlockStack>
+            </Banner>}
             {queue.total > 0 && <Banner title={`Refunds to check (${queue.total})`} tone="warning">
               <BlockStack gap="300">
                 <Text as="p">Open a return to check its payment in Shopify. Do not send a second refund.</Text>

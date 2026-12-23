@@ -126,10 +126,13 @@ async function handlePortal(request: Request) {
     }
     let created;
     try {
-      created = await reservePortalReturns(prisma, identity, reason, resolved);
+      created = await reservePortalReturns(prisma, identity, reason, resolved, session.accessToken);
     } catch {
       console.error("[portal] Unable to reserve return batch");
       return json({ error: "Unable to save your request right now. Please try again later." }, { status: 503 });
+    }
+    if (created === "limit") {
+      return json({ error: "We couldn’t submit your request online. Please contact the store directly with your order number." }, { status: 409 });
     }
     if (created === "expired") return signInAgain();
     if (!created) {

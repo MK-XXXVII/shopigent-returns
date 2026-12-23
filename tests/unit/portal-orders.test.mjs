@@ -13,11 +13,16 @@ process.env.SHOPIFY_APP_URL = origin;
 const sessionToken = randomBytes(32).toString("base64url");
 const digest = (...parts) => createHmac("sha256", secret).update(JSON.stringify(["returns/v1", ...parts])).digest("hex");
 const writes = [];
+const usage = [];
 const tx = { policy: { findMany: async () => [] }, shop: { findUnique: async () => null }, portalSession: {
   findUnique: async ({ where }) => where.tokenHash === digest("session", sessionToken) ? {
     ...where, shop, contactHash: digest("contact", shop, email), expiresAt: new Date(Date.now() + 60_000),
   } : null,
   deleteMany: async () => ({ count: 1 }),
+}, portalUsage: {
+  aggregate: async () => ({ _sum: { units: usage.reduce((sum, entry) => sum + entry.units, 0) } }),
+  create: async ({ data }) => usage.push(data),
+  deleteMany: async () => ({ count: 0 }),
 }, returnRequest: {
   findFirst: async () => null,
   create: async ({ data }) => {
@@ -42,6 +47,7 @@ const order = {
 
 async function submit(t, selections, orders = [order], status = 200, change = () => {}) {
   writes.length = 0;
+  usage.length = 0;
   t.mock.method(globalThis, "fetch", async () => Response.json({ orders }, { status }));
   const body = new FormData();
   for (const [key, value] of Object.entries({
@@ -89,6 +95,7 @@ test("valid input uses Shopify metadata and a partial quantity", async (t) => {
   assert.equal(response.status, 200);
   assert.equal(writes.length, 1);
   assert.equal(writes[0].orderName, "#101");
+  assert.deepEqual(usage.map(r => [r.shop, r.units]), [[shop, 1]]);
   assert.deepEqual(writes[0].items, [{
     id: "11", variantId: "gid://shopify/ProductVariant/21", title: "Sample", quantity: 2, price: "7.25", sku: "",
   }]);
@@ -179,6 +186,7 @@ test("a batch of two different orders keeps the right items and prices", async (
   const second = { ...order, id: 102, name: "#102", line_items: [{ ...order.line_items[0], id: 12, price: "2.50" }] };
   const response = await submit(t, [["101:11", "1"], ["102:12", "2"]], [order, second]);
   assert.equal(response.status, 200);
+  assert.deepEqual(usage.map(r => [r.shop, r.units]), [[shop, 2]]);
   assert.deepEqual(writes.map((row) => [row.orderId, row.items[0].id, row.items[0].price]), [
     ["101", "11", "7.25"], ["102", "12", "2.50"],
   ]);

@@ -265,12 +265,19 @@ test("creation uses the correct fulfilled order line even when variants repeat",
   assert.equal(payloads.length, 1);
 });
 
-test("an eligible agent can save a clearly attributed proposal, not change a decision or pay", async () => {
+test("an eligible agent can save a clearly attributed proposal, not change a decision or pay", async (t) => {
+  const fixture = partnerFixture(t, shop, "pro-v2");
+  await prisma.session.upsert({ where: { shop_isOnline: { shop, isOnline: false } }, update: { accessToken: key },
+    create: { shop, state: "fixture", accessToken: key } });
+  const pro = fixture.contract;
+  fixture.contract = null;
   const row = await candidate({ status: "PENDING" });
   const args = { returnId: row.id, recommendation: "review", reason: "Check the seal before accepting this item." };
   await prisma.shop.upsert({ where: { shop }, update: { planStatus: "cancelled" }, create: { shop, id: shop, planName: "pro", planStatus: "cancelled" } });
   assert.ok((await call("suggest_resolution", args)).error);
   await prisma.shop.update({ where: { shop }, data: { planName: "pro", planStatus: "active" } });
+  assert.ok((await call("suggest_resolution", args)).error);
+  fixture.contract = pro;
   assert.ok((await call("suggest_resolution", { ...args, recommendation: "refund" })).error);
   const foreign = await candidate({ shop: other, status: "PENDING" });
   assert.ok((await call("suggest_resolution", { ...args, returnId: foreign.id })).error);
@@ -587,4 +594,147 @@ test("dashboard surfaces older open refunds across pages and excludes private ke
   assert.ok(first.recentReturns.every(r => !ids.includes(r.id)));
   const listing = await (await list.loader({ request: new Request(origin) })).json();
   assert.doesNotMatch(JSON.stringify([first, last, listing]), /operationKey|customerEmail|policyReview/);
+});
+
+function partnerFixture(t, tenant, handle = "growth-v2") {
+  const partner = randomUUID();
+  const env = { SHOPIFY_PARTNER_ID: "123", SHOPIFY_PARTNER_ACCESS_TOKEN: partner,
+    SHOPIFY_GROWTH_HANDLE: "growth-v2", SHOPIFY_PRO_HANDLE: "pro-v2" };
+  const prior = { ...process.env };
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const k of Object.keys(env)) {
+      if (prior[k] === undefined) delete process.env[k]; else process.env[k] = prior[k];
+    }
+  });
+  const shop = { id: "gid://shopify/Shop/42", myshopifyDomain: tenant };
+  const app = { id: "gid://shopify/App/22" };
+  const plan = { shop, billingPeriod: "EVERY_30_DAYS", cancelAtEndOfCycle: false, trialEndsAt: null,
+    currentBillingCycle: { startTime: new Date(Date.now() - 86400000).toISOString(), endTime: new Date(Date.now() + 29 * 86400000).toISOString() },
+    items: [{ handle, price: { active: true, __typename: "FlatRatePrice", currency: "USD", amount: handle === "pro-v2" ? "79.00" : "29.00" } }],
+    pendingUpdate: null };
+  const fixture = { calls: [], contract: plan, errors: [], partner, app, shop };
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    const { query, variables } = JSON.parse(opts.body);
+    const credential = new Headers(opts.headers).get("x-shopify-access-token");
+    fixture.calls.push({ url, query, variables, redirect: opts.redirect, expectedCredential: credential === (new URL(url).host === tenant ? key : partner) });
+    if (new URL(url).host === tenant) return Response.json({ data: { shop, currentAppInstallation: { app } } });
+    return Response.json({ data: { activeSubscription: fixture.contract }, errors: fixture.errors });
+  });
+  return fixture;
+}
+
+test("hosted billing never grants a plan on click and only shows the verified current shop", async (t) => {
+  const tenant = "hosted.myshopify.com";
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop: tenant, accessToken: key } }));
+  const fixture = partnerFixture(t, tenant);
+  const { action, loader } = await import("../../app/routes/app.billing.tsx");
+  const request = new Request(`${origin}/app/billing?plan_handle=pro&shop=${other}`);
+  const click = await action({ request: new Request(request.url, { method: "POST", body: new URLSearchParams({ planKey: "pro" }) }) });
+  assert.equal(await prisma.shop.count({ where: { shop: tenant } }), 0);
+  assert.equal(click.status, 405);
+  const load = async () => (await loader({ request })).json();
+  const view = await load();
+  assert.equal(view.plan.tier, "growth");
+  assert.equal(view.plan.state, "active");
+  assert.equal(view.usage.used, 0);
+  assert.equal(view.pricingUrl, "https://admin.shopify.com/store/hosted/charges/shopigent-returns/pricing_plans");
+  assert.equal(fixture.calls.length, 2);
+  assert.ok(fixture.calls.every(x => x.expectedCredential && x.redirect === "error" && !x.query.includes("mutation")));
+  assert.equal(fixture.calls[1].url, "https://partners.shopify.com/123/api/2026-07/graphql.json");
+  assert.deepEqual(fixture.calls[1].variables, { appId: fixture.app.id, shopId: fixture.shop.id });
+  assert.ok(!JSON.stringify(view).includes(fixture.partner));
+  fixture.errors = [{ message: "unavailable" }];
+  assert.equal((await load()).plan.state, "unverified");
+  fixture.errors = [];
+  fixture.contract = null;
+  assert.equal((await load()).plan.state, "free");
+});
+
+async function submitOrders(tenant, ids, accessToken) {
+  const contactHash = randomUUID(), tokenHash = randomUUID();
+  await prisma.portalSession.create({ data: { shop: tenant, contactHash, tokenHash, expiresAt: new Date(Date.now() + 60000) } });
+  const result = await reservePortalReturns(prisma, { shop: tenant, email, contactHash, tokenHash }, "wrong_size",
+    ids.map(orderId => ({ orderId, orderName: `#${orderId}`, items: [item, { ...item, id: "23" }],
+      orderedAt: new Date().toISOString(), fulfilled: true, currency: "EUR" })), accessToken);
+  return { result, tokenHash };
+}
+
+test("quota counts orders, not items, and rejects an entire batch before consuming the session", async () => {
+  const tenant = "limit.myshopify.com";
+  const ids = Array.from({ length: 9 }, (_, i) => String(i + 10));
+  assert.equal((await submitOrders(tenant, ids)).result.length, 9);
+  assert.equal((await submitOrders(tenant, ids)).result, null);
+  const { result, tokenHash } = await submitOrders(tenant, ["200", "201"]);
+  assert.ok(result === "limit");
+  assert.equal(await prisma.portalSession.count({ where: { tokenHash } }), 1);
+  assert.equal(await prisma.returnRequest.count({ where: { shop: tenant } }), 9);
+  const competing = await Promise.all([submitOrders(tenant, ["202"]), submitOrders(tenant, ["203"])]);
+  assert.equal(competing.filter(x => x.result === "limit").length, 1);
+  assert.equal(await prisma.returnRequest.count({ where: { shop: tenant } }), 10);
+  await prisma.returnRequest.deleteMany({ where: { shop: tenant } });
+  assert.ok((await submitOrders(tenant, ["204"])).result === "limit");
+  assert.equal((await submitOrders("separate.myshopify.com", ["204"])).result.length, 1);
+});
+
+test("MCP discovery and execution follow the current plan; Pro trends contain only aggregate categories", async (t) => {
+  const tenant = "tools.myshopify.com";
+  const fixture = partnerFixture(t, tenant);
+  const { loader } = await import("../../app/routes/api.mcp.ts");
+  const names = async () => (await handleMcpRequest({ method: "tools/list", id: 2 }, tenant)).result.tools.map(x => x.name);
+  await prisma.shop.create({ data: { shop: tenant, id: tenant, planName: "pro", planStatus: "active" } });
+  await prisma.session.create({ data: { shop: tenant, state: "fixture", accessToken: key } });
+  const tools = await names();
+  assert.ok(tools.includes("suggest_resolution"));
+  assert.ok(!tools.includes("prevention_signals"));
+  assert.equal((await call("prevention_signals", {}, tenant)).error.code, -32001);
+  fixture.contract.items = [{ handle: "pro-v2", price: { ...fixture.contract.items[0].price, amount: "79" } }];
+  assert.ok((await names()).includes("prevention_signals"));
+  await candidate({ shop: tenant, reason: "wrong_size" });
+  await candidate({ shop: tenant, reason: email });
+  await candidate({ shop: other, reason: "wrong_size" });
+  const report = JSON.parse((await call("prevention_signals", {}, tenant)).result.content[0].text);
+  assert.deepEqual(report.categories, [{ reason: "wrong_size", count: 1 }]);
+  assert.equal(report.advisoryOnly, true);
+  assert.ok(!JSON.stringify(report).includes(email));
+  fixture.contract = null;
+  assert.deepEqual(await names(), (await (await loader()).json()).tools);
+  assert.ok(!(await names()).includes("suggest_resolution"));
+  assert.equal((await call("prevention_signals", {}, tenant)).error.code, -32001);
+});
+
+test("dashboard warns at 80%, matches billing boundaries and stops only new submissions on downgrade", async (t) => {
+  const tenant = "cycle.myshopify.com";
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop: tenant, accessToken: key } }));
+  const fixture = partnerFixture(t, tenant);
+  const dashboard = await import("../../app/routes/_index.tsx");
+  const bill = await import("../../app/routes/app.billing.tsx");
+  const load = async route => (await route.loader({ request: new Request(origin) })).json();
+  const { startTime, endTime } = fixture.contract.currentBillingCycle;
+  const seed = (units, submittedAt) => prisma.portalUsage.create({ data: { shop: tenant, units, submittedAt } });
+  await seed(79, new Date());
+  await seed(1, new Date(Date.parse(startTime) - 1));
+  await seed(1, new Date(endTime));
+  assert.equal((await load(dashboard)).usage.warning, false);
+  await seed(1, new Date(startTime));
+  const home = await load(dashboard);
+  assert.deepEqual(home.usage, { used: 80, remaining: 20, warning: true });
+  assert.deepEqual(home.usage, (await load(bill)).usage);
+  await seed(19, new Date());
+  assert.equal((await submitOrders(tenant, ["321"], key)).result.length, 1);
+  assert.ok((await submitOrders(tenant, ["322"], key)).result === "limit");
+  fixture.contract = null;
+  assert.ok((await submitOrders(tenant, ["323"], key)).result === "limit");
+  const row = await candidate({ shop: tenant });
+  t.mock.restoreAll();
+  let mutations = 0;
+  t.mock.method(globalThis, "fetch", async (_, opts) => {
+    if (JSON.parse(opts.body).query.includes("refundCreate")) { mutations++; return Response.json(receipt()); }
+    return Response.json(estimate());
+  });
+  assert.ok((await step(row, (await step(row)).token)).success);
+  assert.equal(mutations, 1);
+  assert.equal((await reload(row)).status, "REFUNDED");
 });

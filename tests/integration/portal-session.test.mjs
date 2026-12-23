@@ -177,11 +177,14 @@ test("an insert failure rolls back the session claim", async (t) => {
   const response = await post(email, await issue(email));
   const cookie = response.headers.get("set-cookie").split(";")[0];
   await prisma.returnRequest.deleteMany();
+  const metered = await prisma.portalUsage.count();
   await db.exec(`ALTER TABLE "ReturnRequest" ADD CONSTRAINT fixture_failure CHECK ("orderId" <> '101')`);
   try { assert.equal((await post(email, selection, cookie)).status, 503); }
   finally { await db.exec(`ALTER TABLE "ReturnRequest" DROP CONSTRAINT fixture_failure`); }
   assert.equal(await prisma.returnRequest.count(), 0);
+  assert.equal(await prisma.portalUsage.count(), metered);
   assert.equal((await post(email, selection, cookie)).status, 200);
+  assert.equal(await prisma.portalUsage.count(), metered + 1);
   assert.equal((await post(email, selection, cookie)).status, 401);
 });
 
@@ -203,6 +206,19 @@ test("the contact hourly quota counts all attempts, not just active challenges",
     await prisma.portalChallenge.update({ where: { id: fields.challengeId }, data: { createdAt: new Date(Date.now() - 15 * 60_000) } });
   }
   assert.equal((await send(email)).status, 429);
+});
+
+test("portal limit shows a store contact fallback, preserves the session and does not create an order", async () => {
+  const email = "contact@example.invalid";
+  const response = await post(email, await issue(email));
+  const cookie = response.headers.get("set-cookie").split(";")[0];
+  await prisma.returnRequest.deleteMany();
+  await prisma.portalUsage.create({ data: { shop, submittedAt: new Date(), units: 10 } });
+  const limited = await post(email, { ...selection, planName: "pro" }, cookie);
+  assert.equal(limited.status, 409);
+  assert.match((await limited.json()).error, /contact the store/i);
+  assert.equal(await prisma.returnRequest.count(), 0);
+  assert.equal((await post(email, { _action: "retry_orders" }, cookie)).status, 200);
 });
 
 test("shop quota caps relay use across different contacts", async () => {
