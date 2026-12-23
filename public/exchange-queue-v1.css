@@ -1,0 +1,64 @@
+/* Size to the Shopify frame, not the browser window. */
+.xq {
+  container-type: inline-size;
+  --purple: #452b60;
+  --green: #269982;
+  overflow-wrap: anywhere;
+  padding-bottom: 24px;
+  font-variant-numeric: tabular-nums;
+}
+.xq article, .xq .xq-compare > div > div { min-width: 0; }
+.xq a:not([class]) { color: var(--purple); text-underline-offset: 3px; }
+.xq :is(button, a):focus-visible { outline: 3px solid #006ec5; outline-offset: 2px; }
+.xq-values, .xq-filters { display: flex; gap: 8px; flex-wrap: wrap; }
+.xq-values > div {
+  padding: 6px 16px;
+  border-inline-start: 4px solid var(--green);
+  background: #edf8f5;
+  border-radius: 8px;
+  color: #155945;
+  flex: 0 1 200px;
+}
+.xq-filters button {
+  border: 1px solid #dcd9df;
+  border-radius: 10px;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  color: var(--purple);
+  background: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.xq-filters button:hover { border-color: var(--purple); }
+.xq-filters button[aria-pressed=true] { color: white; background: var(--purple); border-color: var(--purple); }
+.xq-filters button:disabled { cursor: wait; }
+.xq-filters span { padding-inline: 6px; border-radius: 8px; background: #efeaf5; color: var(--purple); }
+.xq-compare {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: stretch;
+  gap: 12px;
+}
+.xq-compare > div {
+  border-radius: 10px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  padding: 12px;
+  gap: 12px;
+  background: #f6f5f8;
+}
+.xq-compare > div:last-child { background: #edf8f5; }
+.xq-compare > span { place-self: center; color: var(--purple); font-size: 22px; line-height: 1; }
+@container (max-width: 600px) {
+  .xq-compare { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .xq-compare > span { transform: rotate(90deg); }
+  .xq-values > div { flex: 1 1 120px; padding: 8px; }
+  .xq-filters { gap: 6px; padding-inline: 12px; }
+  .xq-filters button { flex: 1 1 auto; gap: 6px; padding: 6px 8px; }
+  .xq button, .xq a[class*=Button] { min-height: 40px; }
+}
