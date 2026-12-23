@@ -190,6 +190,8 @@ model Shop {
   setupPaused    Boolean   @default(false)
   setupSample    String?
   exchangeRequests Boolean @default(true)
+  notices          Json?
+  noticesRevision  Int     @default(0)
 
   @@index([shop])
 }

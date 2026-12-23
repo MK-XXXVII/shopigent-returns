@@ -14,6 +14,7 @@ interface EmailPayload {
   to: string;
   subject: string;
   html: string;
+  text?: string;
   fromName?: string;
   from?: string;
 }
@@ -38,7 +39,7 @@ export async function sendEmail(payload: EmailPayload): Promise<boolean> {
       body: JSON.stringify({
         to: payload.to,
         subject: payload.subject,
-        text: payload.html.replace(/<[^>]*>/g, ""), // strip HTML for plain text fallback
+        text: payload.text ?? payload.html.replace(/<[^>]*>/g, ""), // strip HTML for plain text fallback
         html: payload.html,
         fromName,
         from: payload.from || from,
@@ -72,7 +73,7 @@ const LOGO_HTML = `<table width="100%" cellpadding="0" cellspacing="0" style="ma
 </table>`;
 const FOOTER_HTML = `<hr><p style="color:#6b7280;font-size:12px;text-align:center">Shopigent Returns — AI-powered return management</p>`;
 
-function emailBody(inner: string): string {
+export function emailBody(inner: string): string {
   return `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#fff;border-radius:8px;border:1px solid #e1e3e5">
     ${LOGO_HTML}
     ${inner}

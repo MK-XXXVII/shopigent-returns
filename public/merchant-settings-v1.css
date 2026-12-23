@@ -1,0 +1,19 @@
+/* Size to the embedded card rather than the top-level Shopify viewport. */
+.merchant-settings { container-type: inline-size; overflow-wrap: anywhere; }
+.merchant-settings nav { display: flex; flex-wrap: wrap; gap: 6px; }
+.merchant-settings nav button { min-height: 40px; flex: 1 1 124px; }
+.merchant-settings nav button[aria-pressed=true] { color: white; background: #452b60; box-shadow: none; }
+.merchant-settings a { color: #452b60; text-underline-offset: 3px; }
+.merchant-settings :is(a, button):focus-visible { outline: 3px solid #006ec5; outline-offset: 3px; }
+.ns-grid { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 20px; }
+.ns-grid > * { min-width: 0; }
+.ns-check { border-top: 1px solid #ebe8ee; padding: 10px 0 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ns-helper, .ns-paper { padding: 16px; border-radius: 12px; background: #f8f6fb; border: 1px solid #e8dfef; }
+.ns-copy { white-space: pre-line; line-height: 1.55; }
+.ns-paper { border: 1px solid #e0dde4; border-top: 4px solid #269982; background: #fff; padding: 20px; color: #312938; }
+.ns-paper h3 { font-weight: 650; color: #452b60; font-size: 16px; line-height: 1.4; }
+.ns-paper p { margin-top: 14px; font-size: 14px; line-height: 1.55; }
+@container (min-width: 670px) {
+  .ns-grid { grid-template-columns: minmax(0,1.05fr) minmax(0,1fr); }
+  .ns-grid > :last-child { position: sticky; top: 16px; }
+}

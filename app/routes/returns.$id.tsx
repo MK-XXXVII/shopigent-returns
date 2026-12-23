@@ -1,6 +1,7 @@
 import { json, type LoaderFunctionArgs, type ActionFunctionArgs } from "@remix-run/node";
 import { useLoaderData, useNavigate } from "@remix-run/react";
 import { Page } from "@shopify/polaris";
+import { followUp } from "../lib/communications";
 import { ReturnWorkspace } from "../components/ReturnWorkspace";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
@@ -31,8 +32,9 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   if (!row) throw new Response("Not found", { status: 404 });
   const stale = current.shopifyReturnId !== row.shopifyReturnId || (row.shopifyReturnId !== null && synced !== row.status);
   const mode = workspaceMode(row, stale);
-  const [lines, plan] = await Promise.all([
+  const [lines, plan, store] = await Promise.all([
     workspaceItems(row, accessToken), mode === "review" ? currentPlan(shop, accessToken) : null,
+    row.shopifyReturnId ? prisma.shop.findUnique({ where: { shop }, select: { name: true, notices: true, uninstalledAt: true } }) : null,
   ]);
   const record = {
     mode, advisor: plan?.tier === "growth" || plan?.tier === "pro",
@@ -44,7 +46,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   const proposal = agentSuggestion.safeParse(row.aiDecision);
   const orderNumber = row.orderId.split("/").at(-1);
   const orderUrl = orderNumber && /^\d+$/.test(orderNumber) ? `https://admin.shopify.com/store/${shop.split(".")[0]}/orders/${orderNumber}` : null;
-  return json({ record, orderUrl, review: readReview(row.policyReview), proposal: proposal.success ? proposal.data : null },
+  return json({ record, orderUrl, followUp: followUp(row, stale, store), review: readReview(row.policyReview), proposal: proposal.success ? proposal.data : null },
     { headers: { "Cache-Control": "private, no-store" } });
 };
 
