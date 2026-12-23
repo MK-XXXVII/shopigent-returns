@@ -3,7 +3,7 @@ import { z } from "zod";
 import { currentPlan } from "./subscription.server";
 import { catalog } from "./variant-catalog.server";
 import { reasons } from "./portal-orders.server";
-import { readReview } from "./return-policy.server";
+import { currency, itemValue } from "./return-items.server";
 import { refundLabel, refundStates } from "./refund-status";
 
 const size = 10;
@@ -16,23 +16,8 @@ const filters = {
 } satisfies Record<string, Prisma.ReturnRequestWhereInput>;
 const focusKey = z.enum(["all", "ready", "risk", "payment", "exchange"]);
 const flagged = z.object({ flagged: z.literal(true) });
-const currency = z.string().regex(/^[A-Z]{3}$/);
 const reason = z.enum(reasons);
 const variant = z.object({ variantId: z.string().regex(/^gid:\/\/shopify\/ProductVariant\/[1-9]\d{0,19}$/) });
-const price = z.string().regex(/^\d{1,11}(?:\.\d{1,3})?$/);
-const lines = z.array(z.object({ id: z.string().regex(/^[1-9]\d{0,19}$/), price,
-  quantity: z.number().int().positive().max(2147483647) })).min(1).max(100);
-
-// A submission subtotal is not a payout. Withhold it if the saved lines disagree.
-function itemValue(items: unknown, review: unknown) {
-  const saved = readReview(review);
-  const parsed = lines.safeParse(items);
-  if (!parsed.success || !saved || !currency.safeParse(saved.currency).success || !price.safeParse(saved.amount).success) return null;
-  if (new Set(parsed.data.map(line => line.id)).size !== parsed.data.length) return null;
-  const sum = parsed.data.reduce((n, line) => n.plus(new Prisma.Decimal(line.price).times(line.quantity)), new Prisma.Decimal(0));
-  return sum.eq(saved.amount) ? `${saved.currency} ${sum.toFixed(Math.max(2, sum.decimalPlaces()))}` : null;
-}
-
 type Filters = Pick<URLSearchParams | FormData, "get">;
 
 export async function returnQueue(db: PrismaClient, shop: string, access: string | undefined, input: Filters, query = "") {

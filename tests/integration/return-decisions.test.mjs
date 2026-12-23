@@ -946,3 +946,102 @@ test("return queue does not expose a failed search or reload the list for read-o
   assert.equal(response.status, 503);
   assert.doesNotMatch(await response.text(), /private-query/);
 });
+
+async function workspaceFixture(t, tenant) {
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop: tenant, accessToken: key } }));
+  const fixture = partnerFixture(t, tenant);
+  const { loader } = await import("../../app/routes/returns.$id.tsx");
+  const load = row => loader({ params: { id: row.id }, request: new Request(`${origin}/returns/${row.id}?shop=${other}`) });
+  return { fixture, load };
+}
+const snapshot14 = { recommendation: "review", policy: "Original rule", explanation: "Review before deciding.",
+  currency: "EUR", amount: "4.23", orderedAt: null, deadline: null, flagged: true, restockingFee: 0 };
+
+test("return workspace minimizes detail fields and checks the catalog and line totals for this shop only", async t => {
+  const tenant = "workspace.myshopify.com";
+  const { fixture, load } = await workspaceFixture(t, tenant);
+  const line = { ...item, price: "2.115", title: "Original shirt", injected: "private-data" };
+  const pending = { shop: tenant, status: "PENDING", reason: "wrong_size", policyReview: snapshot14,
+    items: [line, { ...line, id: "23" }], fraudSignals: { create: { score: 0.8, signal: "max_returns_per_customer", details: { key: "private-data" } } },
+    decisionLogs: { create: [{ action: "suggest_resolution", actor: "agent", createdAt: new Date(5000), details: { note: "private-data" } },
+      { action: "policy_review", actor: "policy", createdAt: new Date(2000) }] } };
+  const row = await candidate(pending);
+  const foreign = await candidate({ ...pending, shop: other });
+  await assert.rejects(load(foreign), { status: 404 });
+  assert.equal(fixture.calls.length, 0);
+  fixture.products = [{ id: line.variantId, displayName: "Linen shirt · Olive", media: { nodes: [
+    { preview: { image: { url: "https://cdn.shopify.com/s/files/shirt.jpg" } } }] } }];
+  const response = await load(row);
+  assert.match(response.headers.get("Cache-Control") ?? "", /private, no-store/);
+  const result = await response.json();
+  assert.equal(result.record.items.length, 2);
+  assert.equal(result.record.items[0].title, "Linen shirt · Olive");
+  assert.equal(result.record.items[0].image, "https://cdn.shopify.com/s/files/shirt.jpg");
+  assert.equal(result.record.items[0].unit, "EUR 2.115");
+  assert.equal(result.record.itemValue, "EUR 4.23");
+  assert.equal(result.record.refund, null);
+  assert.equal(result.review.policy, "Original rule");
+  assert.deepEqual(result.record.decisionLogs.map(log => log.action), ["suggest_resolution", "policy_review"]);
+  assert.equal(result.record.fraudSignals[0].signal, "max_returns_per_customer");
+  assert.doesNotMatch(JSON.stringify(result), /private-data|gid:|operationKey|refundId|score|variantId/);
+  assert.deepEqual(fixture.calls.filter(c => c.query.includes("PreventionCatalog")).map(c => c.variables.ids), [[line.variantId]]);
+  fixture.catalogShop = { myshopifyDomain: other };
+  const deleted = (await (await load(row)).json()).record.items[0];
+  assert.equal(deleted.title, "Original shirt");
+  assert.equal(deleted.image, null);
+  assert.ok(fixture.calls.every(c => !/mutation|suggestedRefund|returnCalculate/.test(c.query)));
+});
+
+test("return workspace separates verified exchange value, item totals and recorded refunds", async t => {
+  const tenant = "ledger.myshopify.com";
+  const { load } = await workspaceFixture(t, tenant);
+  const get = async data => (await load(await candidate({ shop: tenant, ...data }))).json();
+  const exchange = { status: "CLOSED", operation: "exchange_complete", exchangedCurrency: "KWD", exchangedValue: "20.135",
+    exchange: { variantId: "private-id" }, operationKey: randomUUID() };
+  const done = await get(exchange);
+  assert.equal(done.record.exchangeValue, "KWD 20.135");
+  assert.equal(done.record.refund, null);
+  assert.doesNotMatch(JSON.stringify(done), /private-id|operationKey/);
+  for (const operation of ["exchange_open", "exchange_cancelled", "review_exchange"]) {
+    assert.equal((await get({ ...exchange, operation, operationKey: randomUUID() })).record.exchangeValue, null);
+  }
+  const paid = await get({ status: "REFUNDED", refundCurrency: "GBP", refundAmount: "4.20", refundId: "private-id",
+    policyReview: snapshot14, items: [{ ...item, price: "2.115", quantity: 2 }] });
+  assert.equal(paid.record.itemValue, "EUR 4.23");
+  assert.equal(paid.record.refund, "GBP 4.20");
+  assert.equal((await get({ status: "REFUNDED", refundAmount: "4.20" })).record.refund, null);
+  for (const items of [[null, {}], [item, item], [{ ...item, price: "-1" }], [{ ...item, price: "4.22" }]]) {
+    const { record } = await get({ items, policyReview: snapshot14 });
+    assert.equal(record.itemValue, null);
+    assert.ok(record.items.every(line => line.unit === null));
+  }
+});
+
+test("return workspace defaults to manual checks on stale status, locks and fees without losing verification", async t => {
+  const tenant = "gates.myshopify.com";
+  const { load, fixture } = await workspaceFixture(t, tenant);
+  const get = async data => (await (await load(await candidate({ shop: tenant, ...data }))).json()).record;
+  const pending = { status: "PENDING" };
+  const ready = await get(pending);
+  assert.equal(ready.mode, "review");
+  assert.equal(ready.advisor, true);
+  fixture.contract = null;
+  const free = await get(pending);
+  assert.equal(free.advisor, false);
+  assert.equal(free.mode, "review");
+  assert.equal((await get({})).mode, "refund");
+  assert.equal((await get({ status: "SHIPPED" })).mode, "refund");
+  assert.equal((await get({ status: "REFUNDED" })).mode, "closed");
+  assert.equal((await get({ policyReview: { ...snapshot14, restockingFee: 5 } })).mode, "fee");
+  assert.equal((await get({ shopifyReturnId: "gid://shopify/Return/990" })).mode, "stale");
+  assert.equal((await get({ operationKey: randomUUID() })).mode, "locked");
+  assert.equal((await get({ ...pending, refundId: "saved" })).mode, "locked");
+  assert.equal((await get({ ...pending, operation: "review_approve" })).mode, "locked");
+  assert.equal((await get({ status: "EXCHANGE", operation: "exchange_open" })).mode, "exchange");
+  for (const operation of ["refund", "review_refund", "pending_refund", "failed_refund"]) {
+    assert.equal((await get({ operation, operationKey: randomUUID() })).mode, "verify");
+    assert.equal((await get({ operation })).mode, "locked");
+  }
+  assert.ok(fixture.calls.every(c => !/mutation|suggestedRefund|returnCalculate/.test(c.query)));
+});
