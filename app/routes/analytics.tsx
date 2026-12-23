@@ -1,4 +1,4 @@
-import { json, type LoaderFunctionArgs } from "@remix-run/node";
+import { json, type ActionFunctionArgs, type LoaderFunctionArgs } from "@remix-run/node";
 import { useLoaderData } from "@remix-run/react";
 import {
   Page,
@@ -11,6 +11,30 @@ import {
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
 import { refundTotals } from "../lib/refund.server";
+
+import { PreventionAgent } from "../components/PreventionAgent";
+import { preventionReport } from "../lib/agents/prevention.server";
+import { currentPlan } from "../lib/subscription.server";
+
+export const action = async ({ request }: ActionFunctionArgs) => {
+  const { session } = await shopify.authenticate.admin(request);
+  const headers = { "Cache-Control": "private, no-store" };
+  const form = await request.formData();
+  if (form.get("_action") !== "prevention" || [...form.keys()].length !== 1) {
+    return json({ error: "Invalid request." }, { status: 400, headers });
+  }
+  const { shop, accessToken } = session;
+  if (!accessToken || (await currentPlan(shop, accessToken)).tier !== "pro") {
+    return json({ error: "Prevention Agent requires a verified Pro plan." }, { status: 403, headers });
+  }
+  try {
+    const report = await preventionReport(prisma, shop, accessToken, new Date());
+    if (!report) return json({ error: "More than 2,000 requests in 60 days. No partial ranking shown." }, { status: 422, headers });
+    return json({ report }, { headers });
+  } catch {
+    return json({ error: "Unable to check requests. Try again later." }, { status: 503, headers });
+  }
+};
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await shopify.authenticate.admin(request);
@@ -29,11 +53,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // Total refunded amount
   const totalRefunded = await refundTotals(prisma, shop);
 
-  // Auto-approved (decidedBy = agent)
-  const autoApproved = await prisma.returnRequest.count({
-    where: { shop, decidedBy: "agent" },
-  });
-
   // Average resolution time (for decided returns)
   const decidedReturns = await prisma.returnRequest.findMany({
     where: { shop, decidedAt: { not: null } },
@@ -48,16 +67,20 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     avgResolutionHours = Math.round(totalHours / decidedReturns.length);
   }
 
-  // Returns by day (last 30 days)
-  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  // Include zero days, not the last 14 days with activity.
+  const now = new Date();
+  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 13));
   const recentReturns = await prisma.returnRequest.findMany({
-    where: { shop, createdAt: { gte: thirtyDaysAgo } },
+    where: { shop, createdAt: { gte: start, lte: now } },
     orderBy: { createdAt: "asc" },
     select: { createdAt: true, status: true },
   });
 
   // Group by day
   const dailyCounts: Record<string, { total: number; approved: number; refunded: number }> = {};
+  for (let d = 0; d < 14; d++) {
+    dailyCounts[new Date(+start + d * 86400000).toISOString().slice(0, 10)] = { total: 0, approved: 0, refunded: 0 };
+  }
   recentReturns.forEach((r) => {
     const day = new Date(r.createdAt).toISOString().slice(0, 10);
     if (!dailyCounts[day]) dailyCounts[day] = { total: 0, approved: 0, refunded: 0 };
@@ -103,25 +126,19 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     .sort(([, a], [, b]) => b - a)
     .slice(0, 5);
 
-  // Top returned products
-  const items = allReturns.length > 0 ? await prisma.returnRequest.findMany({
-    where: { shop },
-    select: { items: true },
-  }) : [];
-  const productCounts: Record<string, number> = {};
-  const productRevenue: Record<string, number> = {};
-  items.forEach((r) => {
-    const productItems = r.items as any[];
-    productItems.forEach((item: any) => {
-      const title = item.title || "Unknown";
-      productCounts[title] = (productCounts[title] || 0) + (item.quantity || 1);
-      productRevenue[title] = (productRevenue[title] || 0) + parseFloat(item.price || "0") * (item.quantity || 1);
-    });
-  });
-  const topProducts = Object.entries(productCounts)
-    .sort(([, a], [, b]) => b - a)
-    .slice(0, 5)
-    .map(([name, count]) => ({ name, count, revenue: productRevenue[name] || 0 }));
+  // All-time title counts are not variant IDs. Never add amounts across currencies.
+  const items = await prisma.returnRequest.findMany({ where: { shop }, select: { items: true } });
+  const productCounts = new Map<string, number>();
+  for (const row of items) {
+    if (!Array.isArray(row.items)) continue;
+    for (const item of row.items) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const { title, quantity } = item;
+      if (typeof title !== "string" || !title.trim() || typeof quantity !== "number" || !Number.isSafeInteger(quantity) || quantity <= 0) continue;
+      productCounts.set(title, (productCounts.get(title) ?? 0) + quantity);
+    }
+  }
+  const topProducts = [...productCounts].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([name, count]) => ({ name, count }));
 
   return json({
     stats: {
@@ -132,8 +149,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       refunded: statusMap.REFUNDED || 0,
       exchange: statusMap.EXCHANGE || 0,
       totalRefunded,
-      autoApproved,
-      autoRate: totalReturns > 0 ? Math.round((autoApproved / totalReturns) * 100) : 0,
       avgResolutionHours,
       fraudCount,
       highRiskFraud,
@@ -141,7 +156,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     dailyData,
     topReasons: topReasons.map(([reason, count]) => ({ reason, count })),
     topProducts,
-  });
+  }, { headers: { "Cache-Control": "private, no-store" } });
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -182,7 +197,7 @@ function StatCard({ label, value, tone, prefix, suffix, icon, gradient }: {
               </div>
             </div>
           )}
-          <div style={{ color: valueColor, fontSize: 26, fontWeight: 700, lineHeight: 1.1 }}>
+          <div style={{ color: valueColor, overflowWrap: "anywhere", fontSize: 26, fontWeight: 700, lineHeight: 1.1 }}>
             {prefix}{typeof value === "number" ? value.toLocaleString() : value}{suffix}
           </div>
         </InlineStack>
@@ -234,7 +249,7 @@ export default function AnalyticsPage() {
           <BlockStack gap="400">
             {/* Top stats row */}
             <div className="ana-grid">
-              <StatCard label="Total Returns" value={stats.totalReturns} icon="📦" gradient="linear-gradient(135deg,#7C3AED,#10B981)" />
+              <StatCard label="Total requests" value={stats.totalReturns} icon="📦" gradient="linear-gradient(135deg,#7C3AED,#10B981)" />
               <StatCard label="Pending" value={stats.pending} tone="warning" icon="⏳" gradient="linear-gradient(135deg,#F59E0B,#F97316)" />
               <StatCard label="Approved" value={stats.approved} tone="success" icon="✅" gradient="linear-gradient(135deg,#10B981,#059669)" />
               <StatCard label="Denied" value={stats.denied} tone="critical" icon="🚫" gradient="linear-gradient(135deg,#F43F5E,#DC2626)" />
@@ -242,19 +257,21 @@ export default function AnalyticsPage() {
               <StatCard label="Refunded by currency" value={stats.totalRefunded} icon="💰" gradient="linear-gradient(135deg,#8B5CF6,#7C3AED)" />
             </div>
 
-            {/* Auto-resolution / risk metrics */}
+            {/* Exchange and risk metrics */}
             <div className="ana-grid-wide">
-              <StatCard label="Auto-Resolution Rate" value={stats.autoRate} suffix="%" tone={stats.autoRate > 50 ? "success" : "warning"} icon="⚡" gradient="linear-gradient(135deg,#A855F7,#7C3AED)" />
+              <StatCard label="Open exchanges" value={stats.exchange} icon="⚡" gradient="linear-gradient(135deg,#A855F7,#7C3AED)" />
               <StatCard label="Avg Resolution Time" value={stats.avgResolutionHours} suffix="h" icon="⏱" gradient="linear-gradient(135deg,#64748B,#475569)" />
               <StatCard label="Fraud Signals" value={stats.fraudCount} tone={stats.fraudCount > 0 ? "warning" : undefined} icon="🛡️" gradient="linear-gradient(135deg,#EF4444,#B91C1C)" />
               <StatCard label="High Risk Alerts" value={stats.highRiskFraud} tone={stats.highRiskFraud > 0 ? "critical" : undefined} icon="⚠️" gradient="linear-gradient(135deg,#F97316,#EA580C)" />
             </div>
 
+            <PreventionAgent />
+
             {/* Daily trend chart */}
             <Card>
               <BlockStack gap="300">
-                <Text variant="headingMd" as="h2" fontWeight="bold">Returns Trend (Last 14 Days)</Text>
-                {dailyData.length === 0 ? (
+                <Text variant="headingMd" as="h2" fontWeight="bold">Requests · last 14 days (UTC)</Text>
+                {dailyData.every(([, d]) => !d.total) ? (
                   <Text variant="bodyMd" as="p" tone="subdued">No data for the last 14 days.</Text>
                 ) : (
                   <div style={{ display: "flex", gap: 4, alignItems: "flex-end", height: 120, padding: "8px 0" }}>
@@ -278,8 +295,8 @@ export default function AnalyticsPage() {
                             </span>
                           )}
                         </div>
-                        <span style={{ fontSize: 9, marginTop: 4, color: "var(--p-color-text-secondary)" }}>
-                          {day.slice(5)}
+                        <span title={day} style={{ fontSize: 9, marginTop: 4, color: "var(--p-color-text-secondary)" }}>
+                          {day.slice(8)}
                         </span>
                       </div>
                     ))}
@@ -289,7 +306,7 @@ export default function AnalyticsPage() {
             </Card>
 
             {/* Two column layout for reasons + products */}
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(min(100%, 300px),1fr))", overflowWrap: "anywhere", gap: 16 }}>
               {/* Top return reasons */}
               <Card>
                 <BlockStack gap="200">
@@ -313,19 +330,17 @@ export default function AnalyticsPage() {
               {/* Top returned products */}
               <Card>
                 <BlockStack gap="200">
-                  <Text variant="headingMd" as="h2" fontWeight="bold">Most Returned Products</Text>
+                  <Text variant="headingMd" as="h2" fontWeight="bold">Most requested items · all time</Text>
                   {topProducts.length === 0 ? (
                     <Text variant="bodyMd" as="p" tone="subdued">No data yet.</Text>
                   ) : (
-                    topProducts.map(({ name, count, revenue }) => (
+                    topProducts.map(({ name, count }) => (
                       <div key={name}>
                         <InlineStack align="space-between">
                           <Text variant="bodySm" as="span">{name}</Text>
                           <Text variant="bodySm" as="span" fontWeight="bold">x{count}</Text>
                         </InlineStack>
-                        <Text variant="bodyXs" as="p" tone="subdued">
-                          ${revenue.toFixed(2)} returned value
-                        </Text>
+
                       </div>
                     ))
                   )}
