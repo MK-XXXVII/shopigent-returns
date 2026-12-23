@@ -797,3 +797,152 @@ test("command center prioritizes unresolved work independently of the feed and l
   assert.equal(free.nextCase.image, null);
   assert.equal(free.nextCase.title, "Variant 2");
 });
+
+async function queueFixture(t, tenant) {
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop: tenant, accessToken: key } }));
+  const fixture = partnerFixture(t, tenant);
+  const route = await import("../../app/routes/returns._index.tsx");
+  const url = `${origin}/returns?shop=${other}`;
+  const load = async (filters = "") => route.loader({ request: new Request(url + filters) });
+  const search = async fields => route.action({ request: new Request(url + "&index", {
+    method: "POST", body: new URLSearchParams({ _action: "search_returns", ...fields }),
+  }) });
+  return { fixture, load, search };
+}
+
+test("return queue pages through tied dates beyond 50, keeps status links and isolates the store", async t => {
+  const tenant = "pages.myshopify.com";
+  const { load } = await queueFixture(t, tenant);
+  const createdAt = new Date("2026-03-01T10:00:00Z");
+  await prisma.returnRequest.createMany({ data: Array.from({ length: 53 }, (_, i) => ({
+    shop: tenant, id: `page-${String(i).padStart(2, "0")}`, orderId: String(i + 1), createdAt, customerName: "private-name",
+  })) });
+  await candidate({ shop: tenant, status: "SHIPPED" });
+  await candidate({ shop: other, status: "PENDING", orderName: "foreign-order" });
+  const page = async number => {
+    const response = await load(`&status=PENDING&page=${number}`);
+    assert.match(response.headers.get("Cache-Control") ?? "", /no-store/);
+    const data = await response.json();
+    assert.equal(data.total, 53);
+    assert.equal(data.pages, 6);
+    assert.equal(data.status, "PENDING");
+    assert.doesNotMatch(JSON.stringify(data), /private-name|foreign-order|customerName|customerEmail/);
+    return data;
+  };
+  const rows = [];
+  for (let n = 1; n <= 6; n++) rows.push(...(await page(n)).rows);
+  assert.deepEqual(rows.map(r => r.id), Array.from({ length: 53 }, (_, i) => `page-${String(i).padStart(2, "0")}`));
+  assert.equal((await page(999)).page, 6);
+  assert.equal((await load("&status=invalid&page=-4").then(r => r.json())).total, 54);
+  assert.equal((await load("&status=SHIPPED").then(r => r.json())).total, 1);
+});
+
+test("return queue searches privately across all pages with literal LIKE characters and combined filters", async t => {
+  const tenant = "query.myshopify.com";
+  const { search, load } = await queueFixture(t, tenant);
+  const customerName = "Example_A%z\\Test";
+  const old = await candidate({ shop: tenant, customerName, orderName: "#RX901", createdAt: new Date(0), notes: "secret memo" });
+  await candidate({ shop: other, customerName, orderName: "#RX901" });
+  await candidate({ shop: tenant, customerName: "ExampleXAlongz\\Test", orderName: "#RX902" });
+  await candidate({ shop: tenant, status: "DENIED", customerName, orderName: "#RX903" });
+  await prisma.returnRequest.createMany({ data: Array.from({ length: 51 }, (_, i) => ({ shop: tenant, orderId: String(i) })) });
+  const response = await search({ q: customerName.toLowerCase(), status: "APPROVED", shop: other });
+  assert.match(response.headers.get("Cache-Control"), /no-store/);
+  const data = await response.json();
+  assert.doesNotMatch(JSON.stringify(data), /example_a|secret memo|customerName/i);
+  assert.deepEqual(data.rows.map(r => r.id), [old.id]);
+  assert.equal((await (await search({ q: "rx901" })).json()).total, 1);
+  assert.equal((await (await search({ q: "RX90", sort: "oldest" })).json()).rows[0].id, old.id);
+  assert.equal((await (await load("&q=RX90")).json()).total, 54);
+  for (const fields of [{ q: "x" }, { q: "x".repeat(81) }, { q: "hi\0there" }, { _action: "refund" }]) {
+    assert.equal((await search(fields)).status, 400);
+  }
+});
+
+test("return queue distinguishes actionable, risk, exchange and held payments with contextual counts", async t => {
+  const tenant = "priority.myshopify.com";
+  const { search } = await queueFixture(t, tenant);
+  const pending = { shop: tenant, status: "PENDING" };
+  const flagged = await candidate({ ...pending, exchange: { variantId: "private" }, fraudSignals: { create: { score: 1, signal: "private" } } });
+  const linked = await candidate({ ...pending, shopifyReturnId: "private", policyReview: { flagged: true } });
+  await candidate({ ...pending, operationKey: randomUUID() });
+  const held = await candidate({ shop: tenant, operation: "pending_refund", operationKey: randomUUID() });
+  await candidate({ shop: tenant, status: "REFUNDED", refundId: "private", refundAmount: "12.30", refundCurrency: "EUR" });
+  await candidate({ shop: other, operation: "pending_refund" });
+  const get = async (focus, status = "all") => (await search({ focus, status })).json();
+  const ready = await get("ready");
+  assert.deepEqual(ready.counts, { all: 5, ready: 1, risk: 2, payment: 1, exchange: 1 });
+  assert.deepEqual(ready.rows.map(r => r.id), [flagged.id]);
+  assert.equal(ready.rows[0].flagged, true);
+  assert.equal(ready.rows[0].exchange, true);
+  assert.ok(ready.rows[0].ready);
+  const risk = await get("risk", "PENDING");
+  assert.equal(risk.counts.all, 3);
+  assert.equal(risk.counts.payment, 0);
+  assert.equal(risk.rows.find(r => r.id === linked.id).ready, false);
+  assert.equal((await get("exchange")).total, 1);
+  const payments = await get("payment");
+  assert.deepEqual(payments.rows.map(r => r.id), [held.id]);
+  assert.equal(payments.rows[0].payment, "Payment pending");
+  const all = await get("all");
+  assert.doesNotMatch(JSON.stringify(all), /private|operationKey|refundId|fraudSignals|policyReview/);
+  assert.equal(all.rows.find(r => r.status === "REFUNDED").amount, "EUR 12.30");
+});
+
+test("return queue uses one shop catalog read, checks amounts and limits advisor access", async t => {
+  const tenant = "products.myshopify.com";
+  const { fixture, load } = await queueFixture(t, tenant);
+  const pending = { shop: tenant, status: "PENDING", reason: "wrong_size", items: [{ ...item, quantity: 2, price: "2.115" }],
+    policyReview: { recommendation: "review", policy: null, explanation: "private", currency: "EUR", amount: "4.23",
+      orderedAt: null, deadline: null, flagged: false, restockingFee: null } };
+  const valid = await candidate(pending);
+  const invalid = await candidate({ ...pending, reason: "private", items: [item] });
+  fixture.products = [{ id: item.variantId, displayName: "Canvas bag · Sand", media: { nodes: [
+    { preview: { image: { url: "https://cdn.shopify.com/s/files/bag.jpg" } } }] } }];
+  const first = await (await load()).json();
+  const row = first.rows.find(r => r.id === valid.id);
+  assert.equal(first.advisor, true);
+  assert.equal(row.title, "Canvas bag · Sand");
+  assert.equal(row.image, "https://cdn.shopify.com/s/files/bag.jpg");
+  assert.equal(row.reason, "wrong_size");
+  assert.equal(row.amount, "EUR 4.23");
+  assert.equal(first.rows.find(r => r.id === invalid.id).amount, null);
+  assert.doesNotMatch(JSON.stringify(first), /private|gid:|Sample/);
+  assert.deepEqual(fixture.calls.filter(x => x.query.includes("PreventionCatalog")).map(x => x.variables.ids), [[item.variantId]]);
+  assert.ok(fixture.calls.every(x => !/mutation|returnCalculate/.test(x.query)));
+  fixture.catalogShop = { myshopifyDomain: other };
+  fixture.contract = null;
+  const free = await (await load()).json();
+  assert.equal(free.advisor, false);
+  assert.equal(free.rows[0].image, null);
+  assert.equal(free.rows[0].title, "Variant 2");
+});
+
+test("return queue short order searches ignore random request ID fragments; a displayed reference works", async t => {
+  const tenant = "reference.myshopify.com";
+  const { search } = await queueFixture(t, tenant);
+  await candidate({ shop: tenant, id: "f1234567-0000-0000-0000-000000000000" });
+  const match = await candidate({ shop: tenant, id: "abcde000-0000-0000-0000-000000000000", orderName: "#123" });
+  assert.deepEqual((await (await search({ q: "123" })).json()).rows.map(r => r.id), [match.id]);
+  assert.equal((await (await search({ q: "F1234567" })).json()).total, 1);
+});
+
+test("return queue does not expose a failed search or reload the list for read-only previews", async t => {
+  const { search } = await queueFixture(t, "failure.myshopify.com");
+  const { shouldRevalidate } = await import("../../app/routes/returns._index.tsx");
+  const currentUrl = new URL(`${origin}/returns`);
+  for (const intent of ["search_returns", "preview_resolution", "confirm"]) {
+    const formData = new FormData();
+    formData.set("_action", intent);
+    const args = { formMethod: "post", currentUrl, nextUrl: currentUrl, formData, defaultShouldRevalidate: true };
+    assert.equal(shouldRevalidate(args), intent === "confirm");
+    assert.equal(shouldRevalidate({ ...args, nextUrl: new URL(`${currentUrl}?page=2`) }), true);
+  }
+  const original = prisma.$transaction;
+  t.after(() => { prisma.$transaction = original; });
+  prisma.$transaction = async () => { throw new Error("private-query"); };
+  const response = await search({ q: "private-query" });
+  assert.equal(response.status, 503);
+  assert.doesNotMatch(await response.text(), /private-query/);
+});
