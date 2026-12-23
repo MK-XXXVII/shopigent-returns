@@ -1,0 +1,101 @@
+/* Single responsive layout for the embedded queue, including narrow admin frames. */
+.rq {
+  --purple: #452b60;
+  container-type: inline-size;
+  padding-bottom: 24px;
+  scroll-margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+.rq :is(a, button):focus-visible { outline: 3px solid #006ec5; outline-offset: 3px; }
+.rq .rq-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px 8px;
+  align-items: end;
+}
+.rq .rq-controls > * { min-width: 0; }
+.rq .rq-priorities {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.rq .rq-priorities button {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 10px 12px;
+  min-height: 46px;
+  background: #fff;
+  border: 1px solid #dedce2;
+  border-radius: 10px;
+  color: #424047;
+  font: inherit;
+  font-weight: 550;
+  text-align: left;
+}
+.rq .rq-priorities button:first-child { grid-column: 1 / -1; }
+.rq .rq-priorities button:disabled { cursor: progress; }
+.rq .rq-priorities strong { font-size: 16px; color: #136c59; font-variant-numeric: tabular-nums; }
+.rq .rq-priorities button:hover { border-color: var(--purple); }
+.rq .rq-priorities button[aria-pressed=true] {
+  color: var(--purple);
+  background: #f7f3fa;
+  border-color: var(--purple);
+  box-shadow: inset 0 0 0 1px var(--purple);
+}
+.rq .rq-priorities button[aria-pressed=true] strong { color: inherit; }
+.rq .rq-summary, .rq .rq-pages, .rq .rq-money {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.rq .rq-summary { padding-inline: 5px; }
+.rq .rq-pages { justify-content: center; gap: 16px; padding-block: 8px; }
+.rq .rq-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+}
+.rq .rq-money, .rq .rq-actions { grid-column: 1 / -1; }
+.rq .rq-money { border-top: 1px solid #e8e7eb; padding-top: 12px; }
+.rq .rq-actions { display: grid; gap: 8px; }
+.rq a.rq-primary {
+  padding: 10px 12px;
+  background: var(--purple);
+  border-radius: 9px;
+  text-align: center;
+  font-weight: 600;
+  color: #fff;
+  text-decoration: none;
+}
+.rq a.rq-primary:hover { background: #35204b; }
+.rq .rq-actions > button { min-height: 38px; }
+.rq .rq-notice { background: #fff4d6; border-radius: 8px; padding: 10px 12px; color: #604410; }
+@container (max-width: 485px) {
+  .rq .rq-summary { padding-inline: 16px; }
+  .rq .rq-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rq .rq-controls > :is(:first-child, button) { grid-column: 1 / -1; }
+  .rq .rq-controls > button { min-height: 38px; }
+  .rq .rq-priorities button { padding: 8px; }
+}
+@container (min-width: 486px) {
+  .rq .rq-actions { display: flex; justify-content: flex-end; gap: 10px; }
+}
+@container (min-width: 650px) {
+  .rq .rq-controls { grid-template-columns: minmax(0, 1fr) auto 135px 135px; }
+  .rq .rq-item { grid-template-columns: auto minmax(0, 1fr) minmax(100px, 17%) 164px; gap: 16px; }
+  .rq .rq-actions, .rq .rq-money { grid-column: auto; display: grid; gap: 6px; justify-content: stretch; }
+  .rq .rq-money { padding: 0; border-top: none; text-align: end; }
+}
+@container (min-width: 700px) {
+  .rq .rq-priorities { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .rq .rq-priorities button:first-child { grid-column: auto; }
+  .rq .rq-priorities button { flex-direction: column; align-items: start; gap: 8px; }
+  .rq .rq-priorities strong { font-size: 20px; }
+}
