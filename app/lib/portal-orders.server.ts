@@ -19,6 +19,7 @@ const line = z.object({
   title: z.string().min(1),
   price: z.string().regex(/^\d+(?:\.\d+)?$/).refine((value) => Number.isFinite(Number(value))),
   sku: z.string().nullish(),
+  variant_title: z.unknown(),
   quantity: z.number().int().safe().positive(),
   current_quantity: z.number().int().safe().nonnegative().optional(),
 });
@@ -35,7 +36,7 @@ const orderHeader = z.object({
 });
 
 // Only expose the small set of fields the portal needs.
-export function portalOrders(orders: unknown[], email: string) {
+export function portalOrders(orders: unknown[], email: string, display = false) {
   return orders.flatMap((raw) => {
     const parsed = orderHeader.safeParse(raw);
     if (!parsed.success || parsed.data.email.trim().toLowerCase() !== email) return [];
@@ -49,6 +50,8 @@ export function portalOrders(orders: unknown[], email: string) {
       return [{
         id: item.id, variantId: `gid://shopify/ProductVariant/${item.variant_id}`,
         title: item.title, quantity, price: item.price, sku: item.sku ?? "",
+        ...(display && typeof item.variant_title === "string" && item.variant_title !== "Default Title"
+          ? { variant: item.variant_title } : {}),
       }];
     });
     if (!items.length) return [];

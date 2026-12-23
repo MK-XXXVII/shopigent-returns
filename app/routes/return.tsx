@@ -1,8 +1,10 @@
 import { json, type ActionFunctionArgs, type LoaderFunctionArgs } from "@remix-run/node";
-import { useLoaderData, useFetcher } from "@remix-run/react";
-import { Card, BlockStack, Text, TextField, Button, Banner, InlineStack, Select } from "@shopify/polaris";
+import { useLoaderData, useFetcher, useLocation } from "@remix-run/react";
+import { BlockStack, TextField, Button } from "@shopify/polaris";
 import { useState } from "react";
-import { ExchangeChoice } from "../components/ExchangeChoice";
+import { PortalItems } from "../components/PortalItems";
+import { PortalFrame } from "../components/PortalFrame";
+import { displayOrders } from "../lib/portal-display.server";
 import prisma from "../lib/db.server";
 import { currentPlan } from "../lib/subscription.server";
 import { exchangeOptions, quoteExchange } from "../lib/exchange-quote.server";
@@ -97,15 +99,16 @@ async function handlePortal(request: Request) {
     if (token) headers.set("Set-Cookie", sessionCookie(token));
     try {
       const orderResult = await getOrdersByEmail(shop, session.accessToken, email);
-      const allOrders = portalOrders(orderResult.orders, email);
-      const customerName = email.split("@")[0];
+      const allOrders = portalOrders(orderResult.orders, email, true);
+      const [orders, plan] = await Promise.all([
+        displayOrders(allOrders, shop, session.accessToken), currentPlan(shop, session.accessToken),
+      ]);
 
       return json({
         verified: true,
-        canExchange: (await currentPlan(shop, session.accessToken)).tier !== "free",
-        customer: { name: customerName },
+        canExchange: plan.tier !== "free",
         email,
-        orders: allOrders,
+        orders,
         message: `Found ${allOrders.length} order(s). Select the items you want to return.`,
       }, { headers });
     } catch {
@@ -173,296 +176,114 @@ function signInAgain() {
   return json({ error: "Please verify your email again." }, { status: 401 });
 }
 
+export const links = () => [{ rel: "stylesheet", href: "/customer-portal-v1.css" }];
+export const meta = () => [{ title: "Returns | Shopigent" }, { name: "robots", content: "noindex, nofollow" }];
+
 export default function ReturnPortal() {
   const { shop, storeName } = useLoaderData<typeof loader>();
-  const fetcher = useFetcher<typeof action>();
-  const [email, setEmail] = useState("");
-  const [code, setCode] = useState("");
-  const [reason, setReason] = useState("");
-  const [exchange, setExchange] = useState(false);
-  // Live quantity state per item: key = `${orderId}:${itemId}`, value = qty
-  const [quantities, setQuantities] = useState<Record<string, number>>({});
+  const location = useLocation();
+  return <PortalSessionView key={`${shop}:${location.key}`} shop={shop} store={storeName} />;
+}
 
+// A failed protected lookup must discard both fetchers and the selection, not just hide a picker.
+function PortalSessionView({ shop, store }: { shop: string; store: string }) {
+  const [reset, setReset] = useState({ generation: 0, error: "" });
+  return <RequestFlow key={reset.generation} shop={shop} store={store} initialError={reset.error}
+    onReset={error => setReset(prev => ({ generation: prev.generation + 1, error }))} />;
+}
+
+function RequestFlow({ shop, store, onReset, initialError }: {
+  shop: string; store: string; onReset: (error: string) => void; initialError: string;
+}) {
+  const fetcher = useFetcher<typeof action>();
   const data = fetcher.data;
   const isSubmitting = fetcher.state !== "idle";
+  const error = data && "error" in data ? data.error : !data ? initialError : undefined;
+  if (data && "success" in data && data.success) return <PortalFrame store={store} step={4}
+    title={data.exchangeSubmitted ? "Exchange requested" : "Return submitted"}>
+    <p className="cp-note" role="status">{data.message}</p>
+    <h2>What happens next?</h2>
+    <p>Wait for the store’s instructions before sending anything back. If you have questions, contact the store with your order number.</p>
+    <button className="cp-primary" onClick={() => window.location.reload()}>Start another request</button>
+  </PortalFrame>;
+  if (data && "verified" in data && data.verified) return <PortalItems onReset={onReset} shop={shop} store={store} orders={data.orders}
+    canExchange={data.canExchange} busy={isSubmitting} email={data.email}
+    onRequest={fields => fetcher.submit(fields, { method: "post" })} />;
+  return <Entry store={store} shop={shop} fetcher={fetcher} error={error} />;
+}
 
-  // Determine current step
+// Keep input state in the entry step only; unmount it before rendering orders.
+function Entry({ shop, store, fetcher, error }: { shop: string; store: string;
+  fetcher: ReturnType<typeof useFetcher<typeof action>>; error?: string }) {
+  const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const isSubmitting = fetcher.state !== "idle";
+  const data = fetcher.data;
   const retryEmail = data && "retryOrders" in data && data.retryOrders === true &&
     "email" in data && typeof data.email === "string" ? data.email : undefined;
   const retryOrders = Boolean(retryEmail);
   const otpSent = data && "otpSent" in data && data.otpSent === true;
-  const verified = data && "verified" in data && data.verified === true;
-  const success = data && "success" in data && data.success === true;
-  const error = data && "error" in data ? data.error : undefined;
-  const orders = verified ? data.orders : [];
-  const customer = verified ? data.customer : undefined;
+  const title = retryOrders ? "Find your orders" : otpSent ? "Check your email" : "Find your order";
+  return <PortalFrame store={store} step={retryOrders ? 2 : otpSent ? 1 : 0} title={title} error={error}>
+    {!retryOrders && <p>{otpSent ? `Enter the 6-digit code sent to ${data.email || email}.` :
+      "Enter the email you used at checkout. We’ll send you a code to find your orders."}</p>}
+    {retryOrders && (
+      <fetcher.Form method="post">
+        <input type="hidden" name="_action" value="retry_orders" />
+        <input type="hidden" name="shop" value={shop} />
+        <input type="hidden" name="email" value={retryEmail} />
+        <Button submit variant="primary" loading={isSubmitting}>Try again</Button>
+      </fetcher.Form>
+    )}
 
-  // Step indicator state
-  const step = success ? 4 : verified || retryOrders ? 3 : otpSent ? 2 : 1;
-
-  if (success) {
-    return (
-      <div style={{ maxWidth: 560, margin: "48px auto", padding: "0 20px" }}>
-        <div style={{ textAlign: "center", marginBottom: 24 }}>
-          <div style={{ display: "flex", justifyContent: "center", marginBottom: 8 }}>
-            <img src="/logo-icon.svg" alt="" style={{ width: 100, height: 100 }} />
-          </div>
-          <div style={{ fontSize: 18, fontWeight: 700, color: "#452b60", fontFamily: "'Inter',Arial,sans-serif" }}>
-            Shopigent <span style={{ color: "#269982", fontWeight: 600 }}>Returns</span>
-          </div>
-        </div>
-        <Card>
-          <BlockStack gap="500" align="center">
-            <div style={{
-              width: 72, height: 72, borderRadius: "50%",
-              background: "linear-gradient(135deg, #10B981, #0d9668)",
-              display: "flex", alignItems: "center", justifyContent: "center",
-              boxShadow: "0 8px 24px rgba(16,185,129,.35)",
-              margin: "0 auto"
-            }}>
-              <svg viewBox="0 0 24 24" width="36" height="36" fill="none">
-                <path d="M5 13l4 4L19 7" stroke="#fff" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/>
-              </svg>
-            </div>
-            <BlockStack gap="200" align="center">
-              <Text variant="headingXl" as="h1" alignment="center">{data.exchangeSubmitted ? "Exchange requested" : "Return submitted"}</Text>
-              <Text variant="bodyMd" as="p" alignment="center" tone="subdued">{data.message}</Text>
-            </BlockStack>
-            <Button variant="primary" onClick={() => window.location.reload()}>Submit Another Return</Button>
-          </BlockStack>
-        </Card>
-      </div>
-    );
-  }
-
-  return (
-    <div style={{ maxWidth: 720, margin: "40px auto", padding: "0 20px" }}>
-      {/* Branded header */}
-      <div style={{ textAlign: "center", marginBottom: 28 }}>
-        <div style={{ display: "flex", justifyContent: "center", marginBottom: 12 }}>
-          <img src="/logo-icon.svg" alt="" style={{ width: 120, height: 120 }} />
-        </div>
-        <div style={{ fontFamily: "'Inter',Arial,sans-serif" }}>
-          <div style={{ fontSize: 30, fontWeight: 800, letterSpacing: "-0.5px", color: "#452b60", lineHeight: 1.15 }}>
-            Shopigent
-          </div>
-          <div style={{ fontSize: 20, fontWeight: 600, color: "#269982", letterSpacing: "-0.3px", lineHeight: 1.2, marginTop: 8 }}>
-            Returns
-          </div>
-        </div>
-        {storeName && (
-          <Text variant="bodyMd" as="p" tone="subdued" alignment="center" fontWeight="bold">for {storeName}</Text>
-        )}
-      </div>
-
-      {/* Step indicator */}
-      <div style={{ display: "flex", justifyContent: "center", gap: 8, marginBottom: 24, alignItems: "center" }}>
-        {["Email", "Verify", "Items"].map((label, i) => {
-          const num = i + 1;
-          const active = step === num;
-          const done = step > num;
-          return (
-            <div key={label} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <div style={{
-                width: 28, height: 28, borderRadius: "50%",
-                display: "flex", alignItems: "center", justifyContent: "center",
-                fontWeight: 700, fontSize: 13,
-                background: done || active ? "linear-gradient(135deg,#7C3AED,#10B981)" : "transparent",
-                color: done || active ? "#fff" : "#999",
-                border: done || active ? "none" : "1px solid #ccc",
-              }}>
-                {done ? "✓" : num}
-              </div>
-              <Text variant="bodySm" as="span" fontWeight={active ? "semibold" : "regular"} tone={active ? undefined : "subdued"}>
-                {label}
-              </Text>
-              {num < 3 && <div style={{ width: 32, height: 2, background: step > num ? "#10B981" : "#e3e3e3" }} />}
-            </div>
-          );
-        })}
-      </div>
-
-      <Card>
-        <BlockStack gap="400">
-          <BlockStack gap="200">
-            <Text variant="headingLg" as="h1" fontWeight="bold" alignment="center">
-              {!otpSent && !verified && !retryOrders && "Start a Return"}
-              {retryOrders && "Find Your Orders"}
-              {otpSent && !verified && "Verify Your Email"}
-              {verified && (exchange && data.canExchange ? "Choose a replacement" : "Select items to return")}
-            </Text>
-            <Text variant="bodyMd" as="p" tone="subdued" alignment="center">
-              {!otpSent && !verified && !retryOrders && "Enter your email to receive a verification code."}
-              {otpSent && !verified && `Enter the 6-digit code we sent to ${data.email || email}.`}
-              {verified && `Welcome${customer?.name ? `, ${customer.name}` : ""}! Select your order below.`}
-            </Text>
-          </BlockStack>
-
-          {error && (
-            <Banner tone="critical">{error}</Banner>
-          )}
-
-          {retryOrders && (
-            <fetcher.Form method="post">
-              <input type="hidden" name="_action" value="retry_orders" />
-              <input type="hidden" name="shop" value={shop} />
-              <input type="hidden" name="email" value={retryEmail} />
-              <Button submit variant="primary" loading={isSubmitting}>Try again</Button>
-            </fetcher.Form>
-          )}
-
-          {/* Step 1: Request OTP */}
-          {!otpSent && !verified && !retryOrders && (
-            <fetcher.Form method="post">
-              <input type="hidden" name="_action" value="request_otp" />
-              <input type="hidden" name="shop" value={shop} />
-              <BlockStack gap="300">
-                <TextField
-                  label="Email Address"
-                  type="email"
-                  name="email"
-                  value={email}
-                  onChange={setEmail}
-                  placeholder="your@email.com"
-                  autoComplete="email"
-                  requiredIndicator
-                />
-                <Button submit variant="primary" loading={isSubmitting && fetcher.formData?.get("_action") === "request_otp"} disabled={!email}>
-                  Send Verification Code
-                </Button>
-              </BlockStack>
-            </fetcher.Form>
-          )}
-
-          {/* Step 2: Verify OTP */}
-          {otpSent && !verified && (
-            <fetcher.Form method="post">
-              <input type="hidden" name="_action" value="verify_otp" />
-              <input type="hidden" name="shop" value={shop} />
-              <input type="hidden" name="email" value={data.email || email} />
-              <input type="hidden" name="challengeId" value={data.challengeId} />
-              <BlockStack gap="300">
-                <TextField
-                  label="Verification Code"
-                  type="text"
-                  name="code"
-                  value={code}
-                  onChange={setCode}
-                  placeholder="000000"
-                  maxLength={6}
-                  autoComplete="one-time-code"
-                  requiredIndicator
-                />
-                <Button submit variant="primary" loading={isSubmitting && fetcher.formData?.get("_action") === "verify_otp"} disabled={code.length !== 6}>
-                  Verify & Look Up Orders
-                </Button>
-                <Button variant="plain" onClick={() => window.location.reload()}>Start over</Button>
-              </BlockStack>
-            </fetcher.Form>
-          )}
-
-          {/* Step 3: Orders with items (after OTP verification) */}
-          {verified && data.canExchange && orders.some(o => o.fulfilled) && <>
-            <InlineStack gap="200">
-              <Button pressed={!exchange} onClick={() => setExchange(false)}>Return items</Button>
-              <Button pressed={exchange} onClick={() => setExchange(true)}>Exchange one item</Button>
-            </InlineStack>
-            {exchange && <ExchangeChoice shop={shop} email={data.email} busy={isSubmitting}
-              items={orders.filter(o => o.fulfilled).flatMap(o => o.items.map(i => ({
-                id: `${o.id}:${i.id}`, label: `${o.name} · ${i.title}`,
-              })))}
-              onRequest={fields => fetcher.submit(fields, { method: "post" })} />}
-          </>}
-          {verified && orders.length > 0 && !(exchange && data.canExchange && orders.some(o => o.fulfilled)) && (
-            <fetcher.Form method="post">
-              <input type="hidden" name="_action" value="submit_return" />
-              <input type="hidden" name="shop" value={shop} />
-              <input type="hidden" name="email" value={data.email || ""} />
-              <BlockStack gap="300">
-                <Text variant="bodyMd" as="p">{data.message}</Text>
-                {orders.map((order: any) => {
-                  const orderTotal = parseFloat(order.total);
-                  return (
-                    <Card key={order.id}>
-                      <BlockStack gap="200">
-                        <InlineStack align="space-between">
-                          <Text variant="headingSm" as="h3" fontWeight="bold">{order.name}</Text>
-                          <Text variant="bodySm" as="span" tone="subdued">
-                            {new Date(order.createdAt).toLocaleDateString()} · {order.currency} {orderTotal.toFixed(2)}
-                          </Text>
-                        </InlineStack>
-                        <Text variant="bodySm" as="p" fontWeight="bold">Select items to return:</Text>
-                        {order.items.map((item: any) => (
-                          <InlineStack key={item.id} gap="200" align="space-between" blockAlign="center" wrap={false}>
-                            <InlineStack gap="100" blockAlign="center">
-                              <input
-                                type="checkbox"
-                                name="selectedItemIds"
-                                value={`${order.id}:${item.id}`}
-                                defaultChecked={false}
-                                style={{ width: 16, height: 16, accentColor: "#5c6ac4" }}
-                              />
-                              <Text variant="bodyMd" as="span" fontWeight="medium">{item.title}</Text>
-                            </InlineStack>
-                            <InlineStack gap="100" blockAlign="center">
-                              <Text variant="bodySm" as="span" tone="subdued">Qty: {item.quantity}</Text>
-                              <input
-                                type="number"
-                                name={`returnQty:${order.id}:${item.id}`}
-                                defaultValue={item.quantity}
-                                min="1"
-                                max={item.quantity}
-                                data-price={item.price}
-                                data-item-id={item.id}
-                                onChange={(e) => {
-                                  const q = Math.min(parseInt(e.target.value) || 1, item.quantity);
-                                  setQuantities(prev => ({ ...prev, [`${order.id}:${item.id}`]: q }));
-                                }}
-                                style={{ width: 50, padding: "4px 8px", borderRadius: 4, border: "1px solid #c1c7cd", fontSize: 13, textAlign: "center" }}
-                              />
-                              <Text variant="bodySm" as="span" tone="subdued">× {parseFloat(item.price).toFixed(2)}</Text>
-                              <Text variant="bodySm" as="span" tone="subdued">= </Text>
-                              <Text variant="bodySm" as="span" fontWeight="bold">
-                                {order.currency} {((quantities[`${order.id}:${item.id}`] ?? item.quantity) * parseFloat(item.price)).toFixed(2)}
-                              </Text>
-                            </InlineStack>
-                          </InlineStack>
-                        ))}
-                      </BlockStack>
-                    </Card>
-                  );
-                })}
-                <Select
-                  label="Reason for return"
-                  name="reason"
-                  value={reason}
-                  onChange={setReason}
-                  options={[
-                    { label: "Select a reason...", value: "" },
-                    { label: "Wrong size / Doesn't fit", value: "wrong_size" },
-                    { label: "Damaged or defective", value: "defective" },
-                    { label: "Received the wrong item", value: "wrong_item" },
-                    { label: "Not as described", value: "not_as_described" },
-                    { label: "Color / style not what I expected", value: "color_style" },
-                    { label: "Changed my mind / No longer wanted", value: "changed_mind" },
-                    { label: "Duplicate order", value: "duplicate" },
-                    { label: "Other", value: "other" },
-                  ]}
-                />
-                <Button submit variant="primary" disabled={!reason} loading={isSubmitting}>
-                  Submit Return Request
-                </Button>
-              </BlockStack>
-            </fetcher.Form>
-          )}
-
-          {verified && orders.length === 0 && (
-            <Banner tone="info">
-              <p>{data?.message || "No orders found for this email address."}</p>
-            </Banner>
-          )}
+    {/* Step 1: Request OTP */}
+    {!otpSent && !retryOrders && (
+      <fetcher.Form method="post">
+        <input type="hidden" name="_action" value="request_otp" />
+        <input type="hidden" name="shop" value={shop} />
+        <BlockStack gap="300">
+          <TextField
+            label="Email Address"
+            type="email"
+            name="email"
+            value={email}
+            onChange={setEmail}
+            placeholder="your@email.com"
+            autoComplete="email"
+            requiredIndicator
+          />
+          <Button submit variant="primary" loading={isSubmitting && fetcher.formData?.get("_action") === "request_otp"} disabled={!email}>
+            Send Verification Code
+          </Button>
         </BlockStack>
-      </Card>
-    </div>
-  );
+      </fetcher.Form>
+    )}
+
+    {/* Step 2: Verify OTP */}
+    {otpSent && (
+      <fetcher.Form method="post">
+        <input type="hidden" name="_action" value="verify_otp" />
+        <input type="hidden" name="shop" value={shop} />
+        <input type="hidden" name="email" value={data.email || email} />
+        <input type="hidden" name="challengeId" value={data.challengeId} />
+        <BlockStack gap="300">
+          <TextField
+            label="Verification Code"
+            type="text"
+            name="code"
+            value={code}
+            onChange={setCode}
+            placeholder="000000"
+            maxLength={6}
+            autoComplete="one-time-code"
+            requiredIndicator
+          />
+          <Button submit variant="primary" loading={isSubmitting && fetcher.formData?.get("_action") === "verify_otp"} disabled={code.length !== 6}>
+            Verify & Look Up Orders
+          </Button>
+          <Button variant="plain" onClick={() => window.location.reload()}>Start over</Button>
+        </BlockStack>
+      </fetcher.Form>
+    )}
+  </PortalFrame>;
 }
