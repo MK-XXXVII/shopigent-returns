@@ -1,0 +1,16 @@
+/* Fit the editor to the embedded card rather than the top-level viewport. */
+.pb { container-type: inline-size; overflow-wrap: anywhere; }
+.pb-panel, .pb-colors { display: grid; align-items: start; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+.pb-panel > *, .pb-stage, .pb-colors > * { min-width: 0; }
+.pb-colors { grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; }
+.pb-colors input[type=color] { display: block; cursor: pointer; background: transparent; padding: 0; width: 26px; height: 26px; border: 0; }
+.pb-assistant { border: 1px solid #e4daee; background: #f8f6fb; border-radius: 12px; padding: 14px; }
+.pb-stage { width: 100%; max-width: 680px; margin-inline: auto; }
+.pb-preview { overflow: hidden; border-radius: 16px; background: #f7f7f8; box-shadow: 0 0 0 1px #dedce1; }
+.pb[data-device=mobile] .pb-stage { max-width: 390px; }
+.pb-example { display: block; padding: 9px 12px; color: var(--quiet); font-size: 16px; border: 1px solid #8a8191; border-radius: 8px; }
+.pb-preview .cp-primary { display: block; text-align: center; }
+@container (min-width: 740px) {
+  .pb[data-device=mobile] .pb-panel { grid-template-columns: minmax(0, 1fr) 390px; }
+  .pb[data-device=mobile] .pb-stage { position: sticky; top: 16px; }
+}

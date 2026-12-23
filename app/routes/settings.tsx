@@ -6,9 +6,17 @@ import {
 import * as crypto from "node:crypto";
 import { useState } from "react";
 import shopify from "../shopify.server";
+import { PortalBranding } from "../components/PortalBranding";
+import { themeFor } from "../lib/portal-branding";
+import { saveBranding } from "../lib/portal-branding.server";
 import prisma from "../lib/db.server";
 import { createReturnLabel } from "../lib/label-provider.server";
 import { sendEmail } from "../lib/email.server";
+
+export const links = () => [
+  { rel: "stylesheet", href: "/customer-portal-v1.css" },
+  { rel: "stylesheet", href: "/portal-branding-v1.css" },
+];
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await shopify.authenticate.admin(request);
@@ -16,6 +24,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const config: any = shop?.config || {};
   return json({
     shopDomain: session.shop,
+    store: shop?.name ?? "",
+    branding: themeFor(shop?.portalBranding),
+    revision: shop?.portalRevision ?? 0,
     hasMcpKey: !!shop?.mcpApiKeyHash,
     labelConfig: {
       provider: config.labelProvider || "",
@@ -38,6 +49,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const { session } = await shopify.authenticate.admin(request);
   const formData = await request.formData();
   const _action = formData.get("_action");
+
+  if (_action === "save_branding" || _action === "suggest_branding") {
+    if (request.method !== "POST") return json({ brandingError: "Use the portal settings form." }, { status: 405 });
+    return saveBranding(prisma, session.shop, formData);
+  }
 
   if (_action === "generate_key") {
     const key = "shpg_returns_" + [...Array(32)].map(() => Math.random().toString(36)[2]).join("");
@@ -129,7 +145,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 };
 
 export default function SettingsPage() {
-  const { shopDomain, hasMcpKey, labelConfig, shopAddress } = useLoaderData<typeof loader>();
+  const { shopDomain, store, branding, revision, hasMcpKey, labelConfig, shopAddress } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
   const [copiedMcp, setCopiedMcp] = useState(false);
   const [copiedPortal, setCopiedPortal] = useState(false);
@@ -220,6 +236,8 @@ export default function SettingsPage() {
               </Text>
             </BlockStack>
           </Card>
+
+          <PortalBranding key={shopDomain} branding={branding} revision={revision} store={store} />
 
           <Card>
             <BlockStack gap="400">

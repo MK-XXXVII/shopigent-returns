@@ -1045,3 +1045,104 @@ test("return workspace defaults to manual checks on stale status, locks and fees
   }
   assert.ok(fixture.calls.every(c => !/mutation|suggestedRefund|returnCalculate/.test(c.query)));
 });
+const portalTheme = { logo: "https://cdn.shopify.com/s/files/1/logo.png?v=123", primary: "#203b51", accent: "#176957",
+  shape: "pill", welcome: "Welcome to Cedar.", instructions: "Wait for our reply before shipping.", contact: "help@example.invalid" };
+async function brandingFixture(t) {
+  const tenant = `brand-${randomUUID()}.myshopify.com`;
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop: tenant } }));
+  const settings = await import("../../app/routes/settings.tsx");
+  const portal = await import("../../app/routes/return.tsx");
+  const url = `${origin}/settings?shop=${other}`;
+  const load = async () => (await settings.loader({ request: new Request(url) })).json();
+  const save = (fields, change = () => {}) => {
+    const body = new URLSearchParams({ _action: "save_branding", revision: "0", ...portalTheme, ...fields });
+    change(body);
+    return settings.action({ request: new Request(url, { method: "POST", body }) });
+  };
+  const visible = async (target = tenant) => {
+    const response = await portal.loader({ request: new Request(`${origin}/return?shop=${target}&primary=red`) });
+    assert.match(response.headers.get("cache-control"), /no-store/);
+    return response.json();
+  };
+  return { tenant, load, save, visible };
+}
+
+test("portal branding saves only the approved public fields for the authenticated shop and refuses stale changes", async t => {
+  const { tenant, save, load, visible } = await brandingFixture(t);
+  const config = { labelProvider: "shippo", shippoKey: "private-value", shopAddress: { city: "Private city" } };
+  await prisma.shop.create({ data: { id: tenant, shop: tenant, name: "Cedar", config } });
+  const before = await load();
+  assert.equal(before.revision, 0);
+  assert.equal((await save({})).status, 200);
+  const saved = await load();
+  assert.deepEqual(saved.branding, portalTheme);
+  assert.equal(saved.revision, 1);
+  assert.equal((await save({ welcome: "Stale" })).status, 409);
+  const publicView = await visible();
+  assert.deepEqual(publicView, { shop: tenant, storeName: "Cedar", branding: portalTheme });
+  assert.notDeepEqual((await visible(other)).branding, portalTheme);
+  assert.notDeepEqual((await visible(`${tenant}&shop=${other}`)).branding, portalTheme);
+  assert.deepEqual((await prisma.shop.findUnique({ where: { shop: tenant } })).config, config);
+  assert.equal((await save({ ...before.branding, revision: "1" })).status, 200);
+  assert.deepEqual((await visible()).branding, before.branding);
+});
+test("portal branding rejects invalid styles, remote tracking and unknown or repeated fields before writing", async t => {
+  const { tenant, save, visible } = await brandingFixture(t);
+  for (const fields of [{ primary: "#ffffff" }, { accent: "#777777" }, { primary: "url(https://bad.invalid)" },
+    { logo: "https://example.invalid/logo.png" }, { logo: "https://cdn.shopify.com/s/files/1/logo.svg" },
+    { logo: "https://cdn.shopify.com/s/files/%2e%2e/logo.png" },
+    { contact: "test@example.invalid?bcc=other@example.invalid" }, { instructions: "<a>test</a>" },
+    { welcome: "x".repeat(161) }, { shop: other }, { shape: "custom" }]) assert.equal((await save(fields)).status, 400);
+  assert.equal((await save({}, body => body.append("primary", "#101010"))).status, 400);
+  assert.equal(await prisma.shop.count({ where: { shop: tenant } }), 0);
+  assert.equal((await save({})).status, 200);
+  assert.equal((await visible()).branding.welcome, portalTheme.welcome);
+  await prisma.shop.update({ where: { shop: tenant }, data: { uninstalledAt: new Date() } });
+  assert.equal((await visible()).branding.welcome, "");
+  assert.equal((await save({ revision: "1" })).status, 409);
+});
+
+test("portal branding assistant uses active rules only, never publishes, and catches stale suggestions", async t => {
+  const { tenant, load, save, visible } = await brandingFixture(t);
+  const settings = await import("../../app/routes/settings.tsx");
+  const draft = async () => {
+    const request = new Request(`${origin}/settings?shop=${other}`, { method: "POST",
+      body: new URLSearchParams({ _action: "suggest_branding", tone: "warm" }) });
+    const response = await settings.action({ request });
+    assert.match(response.headers.get("cache-control"), /no-store/);
+    return (await response.json()).suggestion;
+  };
+  const policy = (days, shop = tenant, isActive = true) => prisma.policy.create({ data: { shop, isActive,
+    name: "Private policy", description: "Untrusted free text", conditions: [
+      { field: "maxDays", operator: "lte", value: days }, { field: "maxAmount", operator: "lte", value: 250 },
+      { field: "restockingFee", operator: "eq", value: 5 }] } });
+  await policy(92, other);
+  await policy(95, tenant, false);
+  assert.equal((await draft()).count, 0);
+  await policy(30);
+  const suggestion = await draft();
+  assert.equal(suggestion.count, 1);
+  assert.match(suggestion.instructions, /30 days of purchase/);
+  assert.match(suggestion.instructions, /fee/);
+  assert.doesNotMatch(JSON.stringify(suggestion), /Private policy|Untrusted free text|92 days|95 days|250/);
+  assert.equal((await load()).revision, 0);
+  assert.equal((await visible()).branding.instructions, "");
+  await policy(7);
+  assert.equal((await save({ source: suggestion.source, instructions: suggestion.instructions })).status, 409);
+  const mixed = await draft();
+  assert.doesNotMatch(mixed.instructions, /30 days|7 days/);
+  assert.match(mixed.evidence, /different/);
+  assert.equal((await save({ source: mixed.source, instructions: "Edited by the store." })).status, 200);
+  assert.equal((await visible()).branding.instructions, "Edited by the store.");
+  await prisma.policy.deleteMany({ where: { shop: tenant } });
+  await policy(0);
+  const zero = await draft();
+  assert.match(zero.evidence, /0-day window/);
+  assert.doesNotMatch(zero.instructions, /days|fee|closed|eligible/);
+  await policy(10);
+  await prisma.policy.create({ data: { shop: tenant, isActive: true, name: "Missing amount", conditions: [] } });
+  const incomplete = await draft();
+  assert.match(incomplete.evidence, /incomplete/);
+  assert.doesNotMatch(incomplete.instructions, /days|fee/);
+});
