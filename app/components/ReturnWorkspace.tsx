@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { SerializeFrom } from "@remix-run/node";
 import { Link, useFetcher } from "@remix-run/react";
-import { Badge, Banner, BlockStack, Button, Card, Divider, InlineStack, Text, TextField, Thumbnail } from "@shopify/polaris";
+import { Badge, Checkbox, Banner, BlockStack, Button, Card, Divider, InlineStack, Text, TextField, Thumbnail } from "@shopify/polaris";
 import { ProductIcon } from "@shopify/polaris-icons";
 import type { loader, action } from "../routes/returns.$id";
 import { refundLabel } from "../lib/refund-status";
@@ -135,6 +135,19 @@ const guidance = {
   closed: "No further decision is available here. Check the order in Shopify for the latest details.",
 };
 
+function ManualReply({ followUp }: { followUp: NonNullable<Data["followUp"]> }) {
+  const [label, setLabel] = useState(false);
+  const message = label ? followUp.label : followUp.draft;
+  return <Card><BlockStack gap="300">
+    <Text as="h2" variant="headingMd">Manual follow-up</Text>
+    <p>Check Shopify for updates and prior notifications before using this draft. Nothing is sent here.</p>
+    <Checkbox label="I have a verified return label to attach" checked={label} onChange={setLabel} />
+    <TextField readOnly autoComplete="off" label="Select and copy" multiline={5}
+      value={`${message.subject}\n\n${message.status}\n\n${message.text}`} />
+    {label && <p>Attach the correct label separately before sending.</p>}
+  </BlockStack></Card>;
+}
+
 export function ReturnWorkspace({ data }: Props) {
   const { record: r, proposal } = data;
   const [note, setNote] = useState("");
@@ -205,6 +218,7 @@ export function ReturnWorkspace({ data }: Props) {
           </>}
         </div>
       </BlockStack></Card></div>
+      {data.followUp && <ManualReply key={revision} followUp={data.followUp} />}
       <Timeline record={r} />
     </div>
   </div></div>;

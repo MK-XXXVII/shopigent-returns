@@ -3,7 +3,7 @@ import { z } from "zod";
 import { issueConfirmationToken, verifyConfirmationToken } from "./confirmation.server";
 import { claimOperation, markUncertain, refundReference, releaseRejected } from "./return-actions.server";
 import { readReview } from "./return-policy.server";
-import { sendEmail, refundProcessedEmail } from "./email.server";
+import { notify } from "./communications.server";
 
 const preview = `query RefundPreview($id: ID!, $items: [RefundLineItemInput!]!) {
   order(id: $id) { id refundable presentmentCurrencyCode
@@ -145,7 +145,7 @@ export async function settleRefund(db: PrismaClient, row: ReturnRequest, key: st
       decisionLogs: { create: { actor: "shopify", action: recovered ? "refund_reconciled" : "refund_confirmed", details: { refundId, amount, currency } } } },
   });
   if (row.customerEmail) {
-    const sent = await sendEmail({ ...refundProcessedEmail("Customer", row.orderName || "your order", amount, currency), to: row.customerEmail });
+    const sent = await notify(db, row, { event: "refund", amount, currency });
     await db.decisionLog.create({ data: { returnId: row.id, actor: "system", action: sent ? "refund_email_sent" : "refund_email_failed" } });
   }
   return { success: true, message: `Shopify confirmed ${currency} ${amount} refunded.` };

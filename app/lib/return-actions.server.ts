@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { issueConfirmationToken, verifyConfirmationToken } from "./confirmation.server";
 import { createShopifyReturn, approveShopifyReturn, declineShopifyReturn } from "./shopify-return.server";
-import { sendEmail, returnDeniedEmail } from "./email.server";
+import { notify } from "./communications.server";
 import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient, type ReturnRequest } from "@prisma/client";
 
@@ -92,7 +92,7 @@ export async function decide(db: PrismaClient, row: ReturnRequest, accessToken: 
   } });
   // Shopify notifies for linked decisions. Only local denials need an app email.
   if (!linked && row.customerEmail) {
-    const sent = await sendEmail({ ...returnDeniedEmail("Customer", (row.orderName || "").replace(/[<>&\r\n]/g, ""), "Store review"), to: row.customerEmail });
+    const sent = await notify(db, row, { event: "declined" });
     await db.decisionLog.create({ data: { returnId: row.id, actor: "system", action: sent ? "denial_email_sent" : "denial_email_failed" } });
   }
   return { success: true, message: target === "approve" ? "Return approved. No refund was issued." : "Return declined." };

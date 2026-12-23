@@ -1262,3 +1262,106 @@ test("onboarding dry run uses real ordered policy logic with no customer, quota,
   assert.equal((await send("restart", 9)).status, 200);
   assert.equal((await load()).setup.active, 3);
 });
+
+async function communications(t) {
+  const { tenant, load } = await brandingFixture(t);
+  const settings = await import("../../app/routes/settings.tsx");
+  const save = (fields, edit = () => {}) => {
+    const body = new URLSearchParams({ _action: "save_notice", revision: "0", event: "declined", message: "Contact {{store}} about {{order}}.", ...fields });
+    edit(body);
+    return settings.action({ request: new Request(`${origin}/settings?shop=${other}`, { method: "POST", body }) });
+  };
+  return { tenant, load, save };
+}
+
+test("communications limits editable copy to its store; stale, uninstalled, and ambiguous writes fail", async t => {
+  const { tenant, load, save } = await communications(t);
+  const calls = t.mock.method(globalThis, "fetch", async () => { throw new Error("external call"); });
+  assert.equal((await load()).noticesRevision, 0);
+  for (const fields of [{ event: "otp" }, { event: "constructor" }, { shop: other }, { to: email }, { message: "{{email}}" },
+    { message: "{{order" }, { message: "https://example.invalid/account" }, { message: "<a href='bad'>" }, { message: "x".repeat(401) }]) assert.equal((await save(fields)).status, 400);
+  assert.equal((await save({}, body => body.append("event", "refund"))).status, 400);
+  assert.equal((await save({ _action: "test_label" })).status, 400);
+  assert.equal((await save({})).status, 200);
+  assert.equal((await save({ message: "Old tab" })).status, 409);
+  assert.equal((await save({ revision: "1", event: "refund", message: "Thanks!" })).status, 200);
+  const latest = await load();
+  assert.equal(latest.notices.declined, "Contact {{store}} about {{order}}.");
+  assert.equal(latest.notices.refund, "Thanks!");
+  assert.equal(latest.noticesRevision, 2);
+  assert.equal(latest.relayConfigured, true);
+  await prisma.shop.update({ where: { shop: tenant }, data: { uninstalledAt: new Date() } });
+  assert.equal((await save({ revision: "2" })).status, 409);
+  assert.equal(calls.mock.callCount(), 0);
+});
+
+test("communications applies only approved text after local denial and confirmed refund, never on preview", async t => {
+  const { tenant, save } = await communications(t);
+  const { decide } = await import("../../app/lib/return-actions.server.ts");
+  const { refundStep } = await import("../../app/lib/refund.server.ts");
+  const deliveries = [];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (url === `${origin}/mail`) { deliveries.push(body); return Response.json({}); }
+    return Response.json(body.query.includes("refundCreate") ? receipt() : estimate());
+  });
+  await save({});
+  await save({ revision: "1", event: "refund", message: "Refund note for {{order}}." });
+  await prisma.shop.update({ where: { shop: tenant }, data: { name: "Tea & Co" } });
+  const row = await candidate({ shop: tenant, status: "PENDING", customerEmail: email, orderName: "#501" });
+  const { token } = await decide(prisma, row, key, "deny");
+  assert.equal(deliveries.length, 0);
+  assert.ok((await decide(prisma, row, key, "deny", token)).success);
+  assert.match(deliveries[0].html, /Contact Tea &amp; Co about #501/);
+  assert.match(deliveries[0].text, /Contact Tea & Co about #501/);
+  const paymentRow = await candidate({ shop: tenant, customerEmail: email, orderName: "#502" });
+  const preview = await refundStep(prisma, paymentRow, key);
+  assert.equal(deliveries.length, 1);
+  assert.ok((await refundStep(prisma, paymentRow, key, preview.token)).success);
+  assert.match(deliveries[1].html, /EUR 42.35/);
+  assert.match(deliveries[1].html, /Refund note for #502/);
+  assert.equal(deliveries[1].to, email);
+  assert.equal(deliveries.length, 2);
+});
+
+test("communications settings shows verified configuration separately from delivery and keeps test purchases out", async () => {
+  const { createElement: h } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { createMemoryRouter, RouterProvider } = await import("react-router-dom");
+  const { AppProvider } = await import("@shopify/polaris");
+  const { default: Page } = await import("../../app/routes/settings.tsx");
+  const { defaults } = await import("../../app/lib/communications.ts");
+  const { defaults: branding } = await import("../../app/lib/portal-branding.ts");
+  const data = { store: "Tea", shopDomain: "tea.myshopify.com", labelConfig: { provider: "" }, shopAddress: {},
+    notices: defaults, noticesRevision: 0, relayConfigured: false, active: 0, branding, revision: 0 };
+  const router = createMemoryRouter([{ path: "/settings", Component: Page, loader: () => data, id: "settings" }],
+    { initialEntries: ["/settings"], hydrationData: { loaderData: { settings: data } } });
+  const html = renderToStaticMarkup(h(AppProvider, { i18n: {} }, h(RouterProvider, { router })));
+  assert.match(html, /Health check/);
+  assert.match(html, /Email not configured/);
+  assert.match(html, /Communication Assistant/);
+  assert.doesNotMatch(html, /Test Label Generation|notifications active via|automatically generate|Generate &amp; Send/);
+});
+
+test("communications shipping configuration checks do not buy a label, send mail or expose secrets", async t => {
+  const { tenant, load } = await communications(t);
+  const settings = await import("../../app/routes/settings.tsx");
+  const calls = t.mock.method(globalThis, "fetch", async () => { throw new Error("external call"); });
+  const address = { provider: "shippo", addrLine1: "Test Street 1", addrCity: "Test", addrZip: "1234", addrCountry: "NL" };
+  const save = fields => settings.action({ request: new Request(`${origin}/settings`, { method: "POST",
+    body: new URLSearchParams({ _action: "save_labels", ...address, ...fields }) }) });
+  assert.equal((await save({ provider: "bad" })).status, 400);
+  assert.equal((await save({ addrCountry: "ABC" })).status, 400);
+  assert.equal((await save({ addrLine2: "Suite 1" })).status, 200);
+  const secretValue = randomUUID();
+  await prisma.shop.update({ where: { shop: tenant }, data: { config: { shippoKey: secretValue, keep: true } } });
+  assert.equal((await save({ shippoKey: "***", addrLine2: "" })).status, 200);
+  const data = await load();
+  assert.equal(data.shopAddress.line2, "");
+  assert.ok(!JSON.stringify(data).includes(secretValue));
+  assert.equal(data.labelConfig.shippoKey, "***");
+  const { config } = await prisma.shop.findUnique({ where: { shop: tenant } });
+  assert.equal(config.shippoKey, secretValue);
+  assert.equal(config.keep, true);
+  assert.equal(calls.mock.callCount(), 0);
+});
