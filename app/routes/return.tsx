@@ -3,8 +3,9 @@ import { useLoaderData, useFetcher, useLocation } from "@remix-run/react";
 import { BlockStack, TextField, Button } from "@shopify/polaris";
 import { useState } from "react";
 import { PortalItems } from "../components/PortalItems";
-import { PortalFrame } from "../components/PortalFrame";
+import { PortalFrame, PortalTheme } from "../components/PortalFrame";
 import { displayOrders } from "../lib/portal-display.server";
+import { themeFor } from "../lib/portal-branding";
 import prisma from "../lib/db.server";
 import { currentPlan } from "../lib/subscription.server";
 import { exchangeOptions, quoteExchange } from "../lib/exchange-quote.server";
@@ -22,14 +23,11 @@ import { portalFields, portalOrders, readSelection, resolveSelection } from "../
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const url = new URL(request.url);
-  const shop = url.searchParams.get("shop") || "";
-  // Fetch store display name for branding
-  let storeName = "";
-  if (shop) {
-    const rec = await prisma.shop.findUnique({ where: { shop } }).catch(() => null);
-    storeName = rec?.name || "";
-  }
-  return json({ shop, storeName }, { headers: { "Cache-Control": "private, no-store" } });
+  const shops = url.searchParams.getAll("shop");
+  const shop = shops.length === 1 && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/.test(shops[0]) ? shops[0] : "";
+  const rec = shop ? await prisma.shop.findUnique({ where: { shop, uninstalledAt: null },
+    select: { name: true, portalBranding: true } }).catch(() => null) : null;
+  return json({ shop, storeName: rec?.name ?? "", branding: themeFor(rec?.portalBranding) }, { headers: { "Cache-Control": "private, no-store" } });
 };
 
 // Do not cache order data, authentication errors or the Set-Cookie response.
@@ -180,9 +178,11 @@ export const links = () => [{ rel: "stylesheet", href: "/customer-portal-v1.css"
 export const meta = () => [{ title: "Returns | Shopigent" }, { name: "robots", content: "noindex, nofollow" }];
 
 export default function ReturnPortal() {
-  const { shop, storeName } = useLoaderData<typeof loader>();
+  const { shop, storeName, branding } = useLoaderData<typeof loader>();
   const location = useLocation();
-  return <PortalSessionView key={`${shop}:${location.key}`} shop={shop} store={storeName} />;
+  return <PortalTheme.Provider value={branding}>
+    <PortalSessionView key={`${shop}:${location.key}`} shop={shop} store={storeName} />
+  </PortalTheme.Provider>;
 }
 
 // A failed protected lookup must discard both fetchers and the selection, not just hide a picker.

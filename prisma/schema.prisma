@@ -183,6 +183,8 @@ model Shop {
   uninstalledAt DateTime?
   mcpApiKeyHash String? @unique
   config        Json      @default("{}")
+  portalBranding Json?
+  portalRevision Int       @default(0)
 
   @@index([shop])
 }
