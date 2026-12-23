@@ -1,13 +1,12 @@
 // SMS notification service
 // Two-tier delivery:
-//   1. Email-to-SMS gateways via VPS mail relay (same as email.server.ts) — no API key needed
+//   1. Email-to-SMS gateways via VPS mail relay (requires the configured mail relay)
 //   2. Optional Twilio for Pro plan (uses TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN env vars)
 //
 // Carrier gateways: phone@gateway (e.g., 15551234567@vtext.com)
 // The relay posts an email body that the carrier converts to SMS.
 
-const RELAY_URL = process.env.MAIL_RELAY_URL || "http://localhost:8787/send";
-const RELAY_KEY = process.env.MAIL_RELAY_KEY || "";
+import { postMail } from "./mail-relay.server";
 
 // Twilio (optional — Pro plan)
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID || "";
@@ -36,46 +35,12 @@ function digitsOnly(phone: string): string {
   return phone.replace(/[^0-9]/g, "");
 }
 
-/**
- * Send an SMS via email-to-SMS gateway using the VPS mail relay.
- * Falls back gracefully when RELAY_KEY is unset.
- */
-async function sendViaRelay(
-  gatewayAddress: string,
-  message: string,
-): Promise<boolean> {
-  if (!RELAY_KEY) {
-    console.log("[sms] No MAIL_RELAY_KEY configured, skipping email-to-SMS relay");
-    return false;
-  }
-
-  try {
-    const response = await fetch(RELAY_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-relay-key": RELAY_KEY,
-      },
-      body: JSON.stringify({
-        to: gatewayAddress,
-        subject: "SMS Notification", // carriers often ignore subject
-        text: message,
-        html: `<p>${message.replace(/\n/g, "<br>")}</p>`,
-      }),
-      signal: AbortSignal.timeout(15_000),
-    });
-
-    if (!response.ok) {
-      console.error(`[sms] Relay failed: ${response.status}`);
-      return false;
-    }
-
-    console.log(`[sms] Sent via relay to ${gatewayAddress}`);
-    return true;
-  } catch (err: any) {
-    console.error(`[sms] Relay error: ${err.message}`);
-    return false;
-  }
+function sendViaRelay(gatewayAddress: string, message: string) {
+  const text = message.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  return postMail({
+    to: gatewayAddress, subject: "SMS Notification", text: message,
+    html: `<p>${text.replaceAll("\n", "<br>")}</p>`,
+  });
 }
 
 /**
@@ -106,7 +71,7 @@ async function sendViaTwilio(
     const response = await fetch(
       `https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`,
       {
-        method: "POST",
+        method: "POST", redirect: "error",
         headers: {
           Authorization: `Basic ${auth}`,
           "Content-Type": "application/x-www-form-urlencoded",
@@ -117,15 +82,13 @@ async function sendViaTwilio(
     );
 
     if (!response.ok) {
-      const errBody = await response.text().catch(() => "");
-      console.error(`[sms] Twilio failed: ${response.status} — ${errBody}`);
+      console.error(`[sms] Twilio failed: ${response.status}`);
       return false;
     }
 
-    console.log(`[sms] Sent via Twilio to ${formattedTo}`);
     return true;
-  } catch (err: any) {
-    console.error(`[sms] Twilio error: ${err.message}`);
+  } catch {
+    console.error("[sms] Twilio unavailable");
     return false;
   }
 }
@@ -158,7 +121,7 @@ export async function sendSms(
 ): Promise<boolean> {
   const digits = digitsOnly(to);
   if (!digits || digits.length < 10) {
-    console.error(`[sms] Invalid phone number: "${to}"`);
+    console.error("[sms] Invalid phone number");
     return false;
   }
   if (!message || message.trim().length === 0) {
@@ -177,7 +140,7 @@ export async function sendSms(
   // 2. Fall back to email-to-SMS gateway
   const domain = CARRIER_GATEWAYS[carrier.toLowerCase()];
   if (!domain) {
-    console.error(`[sms] Unknown carrier: "${carrier}". Valid: ${Object.keys(CARRIER_GATEWAYS).join(", ")}`);
+    console.error("[sms] Unknown carrier");
     return false;
   }
 
