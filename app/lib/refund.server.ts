@@ -1,7 +1,7 @@
 import { Prisma, type PrismaClient, type ReturnRequest } from "@prisma/client";
 import { z } from "zod";
 import { issueConfirmationToken, verifyConfirmationToken } from "./confirmation.server";
-import { claimOperation, markUncertain, releaseRejected } from "./return-actions.server";
+import { claimOperation, markUncertain, refundReference, releaseRejected } from "./return-actions.server";
 import { readReview } from "./return-policy.server";
 import { sendEmail, refundProcessedEmail } from "./email.server";
 
@@ -30,7 +30,7 @@ const create = `mutation Refund($input: RefundInput!, $key: String!) {
 }`;
 
 // Never retry a mutation on an ambiguous transport failure, or fall back to a cash gateway.
-async function request(shop: string, accessToken: string, query: string, variables: unknown) {
+export async function request(shop: string, accessToken: string, query: string, variables: unknown) {
   const version = process.env.SHOPIFY_API_VERSION || "2026-07";
   const response = await fetch(`https://${shop}/admin/api/${version}/graphql.json`, {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(12000),
@@ -44,12 +44,12 @@ async function request(shop: string, accessToken: string, query: string, variabl
 }
 const line = z.object({ id: z.string().regex(/^[1-9]\d{0,19}$/), quantity: z.number().int().positive().max(2147483647) });
 const money = z.object({ presentmentMoney: z.object({ amount: z.string().regex(/^\d+(?:\.\d+)?$/), currencyCode: z.string() }) });
-function amount(raw: unknown, currency: string) {
+export function amount(raw: unknown, currency: string) {
   const value = money.parse(raw).presentmentMoney;
   if (value.currencyCode !== currency) throw new Error("Inconsistent currency");
   return new Prisma.Decimal(value.amount);
 }
-const transactionId = z.string().regex(/^gid:\/\/shopify\/OrderTransaction\/\d+$/);
+export const transactionId = z.string().regex(/^gid:\/\/shopify\/OrderTransaction\/\d+$/);
 const suggested = z.object({
   kind: z.literal("SUGGESTED_REFUND"), gateway: z.string().min(1), amountSet: money,
   parentTransaction: z.object({ id: transactionId, status: z.literal("SUCCESS"), kind: z.enum(["SALE", "CAPTURE"]), manualPaymentGateway: z.literal(false) }),
@@ -113,11 +113,15 @@ export async function refundStep(db: PrismaClient, row: ReturnRequest, accessTok
   if (!verifyConfirmationToken(confirmation, secret, row.shop, "process_refund", row.id, quote).valid) {
     return { error: "The preview changed or expired. Review it again." };
   }
-  const key = await claimOperation(db, row, "refund", { amount, currency });
+  const key = await claimOperation(db, row, "refund", {
+    amount, currency, orderId: quote.input.orderId,
+    items: quote.input.refundLineItems.map(({ lineItemId, quantity }) => ({ lineItemId, quantity })),
+    payments: quote.input.transactions.map(({ parentId, amount }) => ({ parentId, amount })),
+  });
   if (!key) return { error: "Return changed or already processing. Refresh the page." };
   let refundId: string;
   try {
-    const data = await request(row.shop, accessToken, create, { input: quote.input, key });
+    const data = await request(row.shop, accessToken, create, { input: { ...quote.input, note: refundReference(key) }, key });
     // No refund object with an explicit, nonempty userErrors array: Shopify refused
     // the mutation deterministically, so release the claim instead of locking it.
     if (data?.refundCreate?.refund === null && z.array(z.object({ field: z.array(z.string()).nullable() })).min(1).safeParse(data.refundCreate.userErrors).success) {
@@ -127,9 +131,18 @@ export async function refundStep(db: PrismaClient, row: ReturnRequest, accessTok
   } catch {
     return markUncertain(db, row, key, "refund");
   }
-  await db.returnRequest.update({ where: { id: row.id, shop: row.shop, operationKey: key, operation: "refund" },
+  return settleRefund(db, row, key, refundId, quote, false);
+}
+
+// Only the winning transition records a settlement and attempts a notification.
+export async function settleRefund(db: PrismaClient, row: ReturnRequest, key: string, refundId: string,
+  { amount, currency }: { amount: string; currency: string }, recovered: boolean) {
+  await db.returnRequest.update({ where: {
+    id: row.id, shop: row.shop, operationKey: key, status: row.status, refundId: null, refundAmount: null,
+    operation: recovered ? row.operation : "refund", updatedAt: recovered ? row.updatedAt : undefined,
+  },
     data: { status: "REFUNDED", refundAmount: amount, refundCurrency: currency, refundId, operation: "confirmed",
-      decisionLogs: { create: { actor: "shopify", action: "refund_confirmed", details: { refundId, amount, currency } } } },
+      decisionLogs: { create: { actor: "shopify", action: recovered ? "refund_reconciled" : "refund_confirmed", details: { refundId, amount, currency } } } },
   });
   if (row.customerEmail) {
     const sent = await sendEmail({ ...refundProcessedEmail("Customer", row.orderName || "your order", amount, currency), to: row.customerEmail });

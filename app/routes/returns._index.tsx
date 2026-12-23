@@ -27,6 +27,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   const returns = await prisma.returnRequest.findMany({
     where,
+    select: { id: true, orderName: true, customerName: true, status: true, decidedBy: true, createdAt: true },
     orderBy: { createdAt: "desc" },
     take: 50,
   });
