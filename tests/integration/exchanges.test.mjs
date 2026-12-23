@@ -552,3 +552,106 @@ test("Prevention Agent checks Pro, isolates shops and falls back without incompl
   assert.equal(basic.dailyData.length, 14);
   assert.equal(basic.dailyData.at(-1)[1].total, 7);
 });
+
+async function queueFixture(t) {
+  const tenant = `queue-${randomUUID()}.myshopify.com`;
+  const state = fixture(t, tenant);
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop: tenant, accessToken: key } }));
+  const exchange = { orderId, fulfillmentLineItemId, lineId, currency: "EUR", variantId: variant, original, product: "Shirt",
+    title: "Blue / M", from: "Blue / S", price: "7.25", tax: "1.26", image };
+  const create = (id, fields = {}) => prisma.returnRequest.create({ data: { id: tenant + id, shop: tenant,
+    orderId: "101", orderName: id, exchange, createdAt: new Date("2026-02-02"), ...fields } });
+  const load = async (query = "") => {
+    const response = await admin.loader({ request: new Request(`${origin}/app/exchanges?shop=${other}&${query}`) });
+    assert.match(response.headers.get("cache-control"), /no-store/);
+    return response.json();
+  };
+  return { create, load, exchange, state };
+}
+
+test("exchange queue prioritizes holds before pagination and keeps separate shop totals", async t => {
+  const { create, load } = await queueFixture(t);
+  for (let i = 0; i < 12; i++) await create(`new-${String(i).padStart(2, "0")}`);
+  const old = await create("older", { createdAt: new Date("2025-01-02") });
+  const hold = await create("hold", { operation: "review_exchange", operationKey: randomUUID(), customerEmail: email });
+  await create("risk", { fraudSignals: { create: { score: 2, signal: email } } });
+  await create("open", { status: "EXCHANGE", operationKey: randomUUID(), operation: "exchange_open", shopifyReturnId: nativeId });
+  const done = { status: "CLOSED", operation: "exchange_complete", operationKey: randomUUID(), shopifyReturnId: nativeId,
+    exchangedCurrency: "EUR", exchangedValue: "7.25" };
+  await create("done", done);
+  await create("done2", { ...done, operationKey: randomUUID(), exchangedCurrency: "KWD", exchangedValue: "9.135" });
+  const foreign = await create("foreign", { ...done, shop: other, operationKey: randomUUID() });
+  const first = await load();
+  assert.equal(first.rows[0].id, hold.id);
+  assert.equal(first.rows[2].id, old.id);
+  assert.deepEqual(first.counts, { all: 18, attention: 2, requests: 13, processing: 1, history: 2 });
+  assert.deepEqual(first.retained, [{ currency: "EUR", value: "7.25", count: 1 }, { currency: "KWD", value: "9.135", count: 1 }]);
+  const last = await load("page=999");
+  assert.equal(first.rows.length, 10);
+  assert.equal(last.page, 2);
+  assert.equal(new Set([...first.rows, ...last.rows].map(r => r.id)).size, 18);
+  assert.equal((await load("focus=requests&page=2")).rows.length, 3);
+  assert.equal((await load("focus=processing")).rows[0].orderName, "open");
+  assert.equal((await load("focus=attention")).rows.length, 2);
+  assert.equal((await load("focus=history")).rows.length, 2);
+  assert.equal((await load("focus=constructor&page=-1")).focus, "all");
+  assert.deepEqual((await load(`case=${foreign.id}`)).rows, []);
+  assert.deepEqual((await load(`case=${old.id}&focus=history`)).rows.map(r => r.id), [old.id]);
+  assert.doesNotMatch(JSON.stringify(first), /buyer@|operationKey|gid:|customerEmail|score|foreign/);
+});
+
+test("exchange queue pairs saved variants with a single catalog read and keeps manual review after downgrade", async t => {
+  const { create, load, exchange, state } = await queueFixture(t);
+  const photo = "https://cdn.shopify.com/s/files/source.jpg";
+  state.products = [{ id: original, displayName: "Renamed", media: { nodes: [{ preview: { image: { url: photo } } }] } }];
+  const request = await create("request", { notes: email, customerName: email });
+  await create("other request", { fraudSignals: { create: { score: 1, signal: email } } });
+  await create("claimed", { operationKey: randomUUID() });
+  await create("linked", { shopifyReturnId: nativeId });
+  await create("malformed", { exchange: { ...exchange, image: "https://evil.invalid" } });
+  await create("open", { status: "EXCHANGE", operationKey: randomUUID(), operation: "exchange_open", shopifyReturnId: nativeId });
+  await create("unknown", { status: "EXCHANGE", operation: "exchange_open" });
+  const data = await load();
+  const get = name => data.rows.find(r => r.orderName === name);
+  assert.equal(get("request").details.originalImage, photo);
+  assert.equal(get("request").details.image, image);
+  assert.equal(get("request").details.from, "Blue / S");
+  assert.equal(get("request").details.to, "Blue / M");
+  assert.equal(get("request").revision, request.updatedAt.toISOString());
+  assert.equal(get("request").canPreview, true);
+  assert.equal(get("other request").flagged, true);
+  assert.ok(data.advisor);
+  for (const name of ["malformed", "claimed", "linked", "open", "unknown"]) assert.equal(get(name).canPreview, false);
+  assert.equal(get("open").canVerify, true);
+  assert.equal(get("unknown").canVerify, false);
+  assert.doesNotMatch(JSON.stringify(data), /evil.invalid|buyer@|operationKey|gid:|customerName|shopifyReturnId/);
+  assert.equal(state.reads.filter(q => q.includes("PreventionCatalog")).length, 1);
+  state.products[0].media.nodes[0].preview.image.url = "https://evil.invalid";
+  state.paid = false;
+  const manual = await load(`case=${request.id}`);
+  assert.equal(manual.advisor, false);
+  assert.equal(manual.rows[0].canPreview, true);
+  assert.equal(manual.rows[0].details.originalImage, null);
+  assert.deepEqual(state.writes, []);
+  assert.ok(!state.reads.some(q => q.includes("returnCalculate")));
+});
+
+test("exchange queue prioritizes archived flags, fee holds and incomplete links even without current risk records", async t => {
+  const { create, load } = await queueFixture(t);
+  const snapshot = { recommendation: "review", policy: "Standard", explanation: "Review this request", flagged: false,
+    orderedAt: null, deadline: null, currency: "EUR", amount: "7.25", restockingFee: 0 };
+  await create("regular", { policyReview: snapshot });
+  await create("archived", { policyReview: { ...snapshot, flagged: true } });
+  await create("fee", { policyReview: { ...snapshot, restockingFee: 5 } });
+  await create("no-link", { status: "EXCHANGE", operation: "exchange_open" });
+  await create("missing", { exchange: {} });
+  await create("unrelated", { exchange: undefined });
+  const result = await load("focus=attention");
+  assert.deepEqual(result.rows.map(r => r.orderName), ["archived", "fee", "missing", "no-link"]);
+  assert.ok(result.rows[0].flagged);
+  assert.ok(result.rows[1].fee);
+  assert.ok(result.rows.slice(1).every(r => !r.canPreview && !r.canVerify));
+  assert.deepEqual((await load("focus=requests")).rows.map(r => r.orderName), ["regular"]);
+  assert.equal(result.counts.all, 5);
+});
