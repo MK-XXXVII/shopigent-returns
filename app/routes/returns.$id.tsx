@@ -17,6 +17,8 @@ import { useState } from "react";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
 import { decide } from "../lib/return-actions.server";
+import { refundLabel } from "../lib/refund-status";
+import { verifyRefund } from "../lib/refund-recovery.server";
 import { refundStep } from "../lib/refund.server";
 import { agentSuggestion, readReview } from "../lib/return-policy.server";
 import { syncReturnFromShopify } from "../lib/shopify-sync.server";
@@ -64,12 +66,13 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
   const token = form.get("confirmationToken");
   const note = form.get("note") ?? "";
   if (typeof target !== "string" || typeof note !== "string" || form.getAll("_action").length !== 1 ||
-    (!target.startsWith("preview_") && (typeof token !== "string" || !token))) {
+    (target !== "verify_refund" && !target.startsWith("preview_") && (typeof token !== "string" || !token))) {
     return json({ error: "Review and confirm this action first." }, { status: 400 });
   }
   const confirmation = typeof token === "string" ? token : undefined;
   try {
     switch (target) {
+      case "verify_refund": return json(await verifyRefund(prisma, row, accessToken));
       case "preview_refund": return json(await refundStep(prisma, row, accessToken));
       case "process_refund": return json(await refundStep(prisma, row, accessToken, confirmation));
       case "preview_approve": return json(await decide(prisma, row, accessToken, "approve", undefined, note));
@@ -99,6 +102,7 @@ function ReturnReview() {
   const logs = r.decisionLogs;
   const navigate = useNavigate();
   const submit = (_action: string, confirmationToken = "") => fetcher.submit({ _action, confirmationToken, note }, { method: "post" });
+  const payment = refundLabel(r.operation);
   const pending = r.status === "PENDING";
   const payable = r.status === "APPROVED" || r.status === "SHIPPED";
   return (
@@ -113,7 +117,13 @@ function ReturnReview() {
                   <Badge tone={STATUS_COLORS[r.status]}>{r.status}</Badge>
                 </InlineStack>
                 {stale && <Banner tone="warning">Shopify status could not be refreshed.</Banner>}
-                {r.operation && r.operation !== "confirmed" && <Banner tone="warning">Action in progress or awaiting verification. Check Shopify before retrying.</Banner>}
+                {payment ? <Banner title={payment} tone={r.operation === "failed_refund" ? "critical" : "warning"}>
+                  <BlockStack gap="200">
+                    <Text as="p">This check never issues a refund. If Shopify confirms payment, we update this return and notify the customer if an email is available.</Text>
+                    <Text as="p">Do not issue another refund while this is unresolved.</Text>
+                    <InlineStack><Button loading={busy} disabled={busy} onClick={() => submit("verify_refund")}>Check refund in Shopify</Button></InlineStack>
+                  </BlockStack>
+                </Banner> : r.operation && r.operation !== "confirmed" && <Banner tone="warning">Action in progress or awaiting verification. Check Shopify before retrying.</Banner>}
                 {r.status === "REFUNDED" && r.refundCurrency && <Text as="p">Refunded: {r.refundCurrency} {String(r.refundAmount)}</Text>}
                 {orderUrl && <Button external url={orderUrl}>Manage shipping and return in Shopify</Button>}
                 {pending && <>
@@ -149,6 +159,7 @@ function ReturnReview() {
                     </BlockStack>
                   </Banner>}
                 </>}
+                {data && "notice" in data && data.notice && <Banner tone="info">{data.notice}</Banner>}
                 {data && "error" in data && data.error && <Banner tone="critical">{data.error}</Banner>}
                 {data && "success" in data && data.success && <Banner tone="success">{data.message}</Banner>}
                 {r.customerName && (

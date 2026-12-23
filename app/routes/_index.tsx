@@ -1,5 +1,5 @@
 import { json, type LoaderFunctionArgs } from "@remix-run/node";
-import { Link, useLoaderData, useNavigate } from "@remix-run/react";
+import { Link, useLoaderData, useNavigate, useSearchParams } from "@remix-run/react";
 import { useState } from "react";
 import {
   Page,
@@ -14,6 +14,8 @@ import {
 import { TitleBar } from "@shopify/app-bridge-react";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
+import { refundQueue } from "../lib/refund-recovery.server";
+import { refundLabel } from "../lib/refund-status";
 import { refundTotals } from "../lib/refund.server";
 import { recordReinstall } from "../lib/privacy.server";
 import { ensureReturnsWebhook } from "../lib/returns-webhook.server";
@@ -42,10 +44,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       decidedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
     },
   });
-  const totalRefunded = await refundTotals(prisma, shop);
+  const [totalRefunded, queue] = await Promise.all([
+    refundTotals(prisma, shop), refundQueue(prisma, shop, new URL(request.url).searchParams.get("refundPage")),
+  ]);
 
   const recentReturns = await prisma.returnRequest.findMany({
     where: { shop },
+    select: { id: true, orderName: true, customerName: true, status: true, decidedBy: true, createdAt: true },
     orderBy: { createdAt: "desc" },
     take: 10,
   });
@@ -57,7 +62,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       approvedToday,
       totalRefunded,
     },
-    recentReturns,
+    recentReturns, queue,
   });
 };
 
@@ -169,7 +174,13 @@ function TrendChart({ counts }: { counts: { label: string; value: number }[] }) 
 }
 
 export default function Dashboard() {
-  const { stats, recentReturns } = useLoaderData<typeof loader>();
+  const { stats, recentReturns, queue } = useLoaderData<typeof loader>();
+  const [params, setParams] = useSearchParams();
+  const showRefunds = (page: number) => {
+    const next = new URLSearchParams(params);
+    next.set("refundPage", String(page));
+    setParams(next, { preventScrollReset: true });
+  };
   const navigate = useNavigate();
   // Client-side status filter for the Recent Returns table (click a KPI card)
   const [activeFilter, setActiveFilter] = useState<string>("all");
@@ -326,6 +337,22 @@ export default function Dashboard() {
         <Layout.Section>
           <div className="dash-page-content">
           <BlockStack gap="400">
+            {queue.total > 0 && <Banner title={`Refunds to check (${queue.total})`} tone="warning">
+              <BlockStack gap="300">
+                <Text as="p">Open a return to check its payment in Shopify. Do not send a second refund.</Text>
+                {queue.rows.map(r => (
+                  <InlineStack key={r.id} gap="200" align="space-between" blockAlign="center">
+                    <Link to={`/returns/${r.id}`}>{r.orderName || "Return"} · {r.id.slice(0, 8)}</Link>
+                    <Text as="span">{refundLabel(r.operation)}</Text>
+                  </InlineStack>
+                ))}
+                {queue.pages > 1 && <InlineStack gap="200" blockAlign="center">
+                  <Button disabled={queue.page === 1} onClick={() => showRefunds(queue.page - 1)}>Previous</Button>
+                  <Text as="span">Page {queue.page} of {queue.pages}</Text>
+                  <Button disabled={queue.page === queue.pages} onClick={() => showRefunds(queue.page + 1)}>Next</Button>
+                </InlineStack>}
+              </BlockStack>
+            </Banner>}
             {/* ─── KPI Overview row — click a card to filter ──────── */}
             <div className="dash-kpi-grid">
               {kpis.map((k) => (

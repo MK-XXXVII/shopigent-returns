@@ -415,3 +415,176 @@ test("an incomplete refusal payload stays locked for investigation", async (t) =
   assert.ok((await step(row, token)).error);
   assert.equal((await reload(row)).operation, "review_refund");
 });
+
+test("refund claim persists exact payment evidence before dispatch without exposing the private key in the note", async (t) => {
+  const row = await candidate();
+  let claim;
+  const writes = transport(t, async () => {
+    claim = await reload(row);
+    throw new Error("interrupted");
+  });
+  await step(row, (await step(row)).token);
+  const { input, key: operationKey } = writes[0].variables;
+  assert.match(input.note, /^Shopigent Returns [a-f0-9]{64}$/);
+  assert.ok(!input.note.includes(operationKey));
+  assert.equal(claim.operationKey, operationKey);
+  assert.deepEqual(claim.decisionLogs.find(l => l.action === "refund_started").details, {
+    reference: input.note, orderId: gid, amount: "42.35", currency: "EUR",
+    items: [{ lineItemId: lineId, quantity: 1 }], payments: [{ parentId: payment, amount: "42.35" }],
+  });
+});
+
+// Interrupt the original request, then exercise the authenticated route with a read-only transport.
+async function interruption(t, crash = false) {
+  const row = await candidate({ customerEmail: email });
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop, accessToken: key } }));
+  const { action } = await import("../../app/routes/returns.$id.tsx");
+  const check = async (target = row, fields = { _action: "verify_refund" }) => {
+    const response = await action({ params: { id: target.id }, request: new Request(origin, {
+      method: "POST", body: new URLSearchParams(fields),
+    }) });
+    return { status: response.status, ...await response.json() };
+  };
+  const refund = receipt().data.refundCreate.refund;
+  const tx = refund.transactions.nodes[0];
+  tx.id = "gid://shopify/OrderTransaction/2";
+  refund.refundLineItems = { pageInfo: { hasNextPage: false }, nodes: [{ quantity: 1, lineItem: { id: lineId } }] };
+  const order = { id: gid, refunds: [] };
+  const calls = [], mail = [];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    if (url === `${origin}/mail`) {
+      mail.push((await reload(row)).status);
+      return Response.json({});
+    }
+    const { query, variables } = JSON.parse(opts.body);
+    calls.push({ query, variables, host: new URL(url).host });
+    if (query.includes("suggestedRefund")) return Response.json(estimate());
+    if (query.includes("refundCreate")) {
+      refund.note = variables.input.note;
+      order.refunds.push({ id: refund.id, note: refund.note });
+      if (crash) return Response.json(receipt());
+      throw new Error("lost response");
+    }
+    if (query.includes("RecoveryIndex")) return Response.json({ data: { order } });
+    if (query.includes("RecoveryReceipt")) return Response.json({ data: { refund } });
+    throw new Error("Unexpected request");
+  });
+  const { token } = await step(row);
+  if (crash) {
+    await db.exec(`ALTER TABLE "DecisionLog" ADD CONSTRAINT stop_commit CHECK (action <> 'refund_confirmed') NOT VALID`);
+    try { await assert.rejects(step(row, token), /stop_commit/); }
+    finally { await db.exec(`ALTER TABLE "DecisionLog" DROP CONSTRAINT stop_commit`); }
+  } else assert.ok((await step(row, token)).error);
+  const reads = calls.length;
+  t.after(() => {
+    assert.equal(calls.filter(c => c.query.includes("refundCreate")).length, 1);
+    assert.ok(calls.slice(reads).every(c => c.host === shop && /^query Recovery/.test(c.query)));
+  });
+  return { row, check, order, refund, tx, mail, queries: () => calls.slice(reads) };
+}
+
+test("merchant recovery confirms one exact receipt once, even on parallel checks and replay", async (t) => {
+  const { row, check, order, refund, queries, mail } = await interruption(t);
+  order.refunds.unshift({ id: "gid://shopify/Refund/556", note: "unrelated" });
+  const foreign = await candidate({ shop: other });
+  assert.equal((await check(foreign)).status, 404);
+  assert.equal((await check(row, [ ["_action", "verify_refund"], ["_action", "process_refund"] ])).status, 400);
+  assert.equal(queries().length, 0);
+  const results = await Promise.all([check(), check()]);
+  assert.equal(results.filter(r => r.success).length, 1);
+  const saved = await reload(row);
+  assert.equal(saved.status, "REFUNDED");
+  assert.equal(saved.refundId, refund.id);
+  assert.equal(saved.refundAmount.toString(), "42.35");
+  assert.equal(saved.refundCurrency, "EUR");
+  assert.equal(saved.decisionLogs.filter(l => l.action === "refund_reconciled").length, 1);
+  assert.ok(queries().every(c => c.variables.id === (c.query.includes("Index") ? gid : refund.id)));
+  const count = queries().length;
+  assert.ok((await check()).error);
+  assert.equal(queries().length, count);
+  assert.deepEqual(mail, ["REFUNDED"]);
+});
+
+test("interrupted local commit can recover after the in-flight window", async (t) => {
+  const { row, check, queries, mail } = await interruption(t, true);
+  assert.equal((await reload(row)).operation, "refund");
+  assert.ok((await check()).error);
+  assert.equal(queries().length, 0);
+  await prisma.returnRequest.update({ where: { id: row.id }, data: { updatedAt: new Date(Date.now() - 120000) } });
+  assert.ok((await check()).success);
+  assert.deepEqual(mail, ["REFUNDED"]);
+});
+
+test("pending and failed transactions remain locked and visible until a proven success", async (t) => {
+  const { row, check, tx, refund, mail } = await interruption(t);
+  const initial = await reload(row);
+  for (const [status, operation] of [["AWAITING_RESPONSE", "pending_refund"], ["PENDING", "pending_refund"], ["FAILURE", "failed_refund"], ["UNKNOWN", "review_refund"]]) {
+    tx.status = status;
+    refund.totalRefundedSet = money("0");
+    await check();
+    const saved = await reload(row);
+    assert.equal(saved.operation, operation);
+    assert.equal(saved.operationKey, initial.operationKey);
+    assert.equal(saved.refundId, null);
+    assert.equal(saved.refundAmount, null);
+    assert.ok((await step(saved)).error);
+    assert.deepEqual(mail, []);
+  }
+  tx.status = "SUCCESS";
+  refund.totalRefundedSet = money("42.35");
+  assert.ok((await check()).success);
+});
+
+test("no proof, duplicate references, wrong identity, incomplete or inconsistent receipts cannot settle", async (t) => {
+  const { row, order, check, refund, mail, queries } = await interruption(t);
+  const original = structuredClone(refund);
+  const entry = order.refunds.pop();
+  for (const entries of [[], [{ ...entry, note: "other" }], [entry, { ...entry, id: "gid://shopify/Refund/777" }]]) {
+    order.refunds = entries;
+    assert.ok((await check()).error);
+  }
+  assert.equal(queries().filter(c => c.query.includes("Receipt")).length, 0);
+  order.refunds = [entry];
+  for (const change of [r => r.id += "1", r => r.note += "!", r => r.order.id += "1", r => r.refundLineItems.nodes[0].quantity++,
+    r => r.refundLineItems.nodes[0].lineItem.id += "1", r => r.refundLineItems.pageInfo.hasNextPage = true,
+    r => r.transactions.pageInfo.hasNextPage = true, r => r.transactions.nodes[0].parentTransaction.id += "1",
+    r => r.transactions.nodes[0].amountSet = money("42.35", "USD"), r => r.transactions.nodes[0].amountSet = money("42.34"),
+    r => r.transactions.nodes.push({ ...r.transactions.nodes[0], status: "FAILURE" }), r => r.totalRefundedSet = money("42.36")]) {
+    Object.assign(refund, structuredClone(original));
+    change(refund);
+    assert.ok((await check()).error);
+    assert.equal((await reload(row)).operation, "review_refund");
+  }
+  assert.ok(queries().some(c => c.query.includes("Receipt")));
+  const count = queries().length;
+  const legacy = await candidate({ operationKey: randomUUID(), operation: "review_refund" });
+  assert.match((await check(legacy)).error, /manual/i);
+  assert.equal(queries().length, count);
+  assert.deepEqual(mail, []);
+});
+
+test("dashboard surfaces older open refunds across pages and excludes private keys, settled and foreign rows", async (t) => {
+  const tenant = "queue.myshopify.com";
+  const { default: sdk } = await import("../../app/shopify.server.ts");
+  t.mock.method(sdk.authenticate, "admin", async () => ({ session: { shop: tenant } }));
+  const { loader } = await import("../../app/routes/_index.tsx");
+  const list = await import("../../app/routes/returns._index.tsx");
+  const page = async (n) => (await loader({ request: new Request(`${origin}/?refundPage=${n}`) })).json();
+  const ids = [];
+  for (const operation of ["review_refund", "pending_refund", "failed_refund", "refund", "review_refund", "review_refund"]) {
+    const row = await candidate({ shop: tenant, operation, operationKey: randomUUID(), customerEmail: email });
+    ids.push(row.id);
+  }
+  for (let i = 0; i < 11; i++) await candidate({ shop: tenant, status: "REFUNDED", operation: "confirmed", operationKey: randomUUID() });
+  const first = await page("bad");
+  const last = await page(999);
+  assert.equal(first.queue.total, 6);
+  assert.equal(first.queue.page, 1);
+  assert.equal(last.queue.page, 2);
+  assert.equal(first.queue.rows.length, 5);
+  assert.deepEqual([...first.queue.rows, ...last.queue.rows].map(r => r.id).sort(), ids.sort());
+  assert.ok(first.recentReturns.every(r => !ids.includes(r.id)));
+  const listing = await (await list.loader({ request: new Request(origin) })).json();
+  assert.doesNotMatch(JSON.stringify([first, last, listing]), /operationKey|customerEmail|policyReview/);
+});

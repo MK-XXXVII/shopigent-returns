@@ -2,12 +2,18 @@ import { z } from "zod";
 import { issueConfirmationToken, verifyConfirmationToken } from "./confirmation.server";
 import { createShopifyReturn, approveShopifyReturn, declineShopifyReturn } from "./shopify-return.server";
 import { sendEmail, returnDeniedEmail } from "./email.server";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient, type ReturnRequest } from "@prisma/client";
+
+// Only this public correlation label travels to the order note, never the retry key.
+export function refundReference(key: string) {
+  return "Shopigent Returns " + createHash("sha256").update("refund:v1:" + key).digest("hex");
+}
 
 // A single database compare-and-swap precedes each remote mutation. Never retry a payment here.
 export async function claimOperation(db: PrismaClient, row: ReturnRequest, operation: string, details: Prisma.InputJsonObject = {}) {
   const operationKey = randomUUID();
+  if (operation === "refund") details = { ...details, reference: refundReference(operationKey) };
   try {
     await db.returnRequest.update({
       where: { id: row.id, shop: row.shop, updatedAt: row.updatedAt, status: row.status,
