@@ -1,4 +1,5 @@
-import { Prisma } from "@prisma/client";
+import { Prisma, type ReturnRequest } from "@prisma/client";
+import { reasons } from "./portal-orders.server";
 import { z } from "zod";
 
 const condition = z.discriminatedUnion("field", [
@@ -49,4 +50,31 @@ export function reviewPolicy(order: Source, submitted: Date, policies: { name: s
     };
   }
   return manual("No active policy matched the order date and item total. Check exceptions before deciding.");
+}
+
+// Only normalized facts can reach the advisor. Never pass customer text, notes or agent prose.
+export function resolutionGate(row: ReturnRequest, flagged: boolean) {
+  if (row.status !== "PENDING" || row.operation || row.operationKey || row.shopifyReturnId || row.refundId || row.refundAmount) {
+    return { kind: "review" as const, why: "Check the latest status in Shopify. Do not start a second action." };
+  }
+  const review = readReview(row.policyReview);
+  if (flagged || review?.flagged) return { kind: "review" as const, why: "Review the risk signals. A flag alone does not justify a denial." };
+  const reason = z.enum(reasons).safeParse(row.reason);
+  if (!review?.deadline || !review.orderedAt || !reason.success || !review.currency ||
+    !(Date.parse(review.orderedAt) <= +row.createdAt && +row.createdAt <= Date.parse(review.deadline))) {
+    return { kind: "review" as const, why: "Check the order date, submission deadline and reason before deciding." };
+  }
+  if (!review.policy?.trim() || review.restockingFee !== 0 || review.recommendation !== "approve") {
+    return { kind: "review" as const, why: "The submission policy requires a manual check. Review exceptions and fees." };
+  }
+  const price = z.string().regex(/^\d{1,11}(?:\.\d{1,3})?$/);
+  const lines = z.array(z.object({ id: z.string().regex(/^[1-9]\d*$/), quantity: z.number().int().positive().safe(), price,
+    variantId: z.string().regex(/^gid:\/\/shopify\/ProductVariant\/[1-9]\d*$/) })).min(1).max(100).safeParse(row.items);
+  if (!lines.success || !/^[A-Z]{3}$/.test(review.currency) || !price.safeParse(review.amount).success ||
+    new Set(lines.data.map(l => l.id)).size !== lines.data.length || !new Prisma.Decimal(review.amount).gt(0) ||
+    !lines.data.reduce((sum, l) => sum.plus(new Prisma.Decimal(l.price).times(l.quantity)), new Prisma.Decimal(0)).eq(review.amount)) {
+    return { kind: "review" as const, why: "Verify the items, quantities and currency in Shopify." };
+  }
+  return { kind: "eligible" as const, reason: reason.data, value: `${review.currency} ${review.amount}`,
+    currency: review.currency, lines: lines.data };
 }
