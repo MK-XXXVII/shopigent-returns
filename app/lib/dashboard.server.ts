@@ -6,6 +6,7 @@ import { refundQueue } from "./refund-recovery.server";
 import { refundTotals } from "./refund.server";
 import { currentPlan } from "./subscription.server";
 import { usageFor } from "./usage.server";
+import { readSetup } from "./onboarding.server";
 
 const summary = { id: true, orderName: true, createdAt: true, updatedAt: true, status: true, items: true } as const;
 const product = z.object({ variantId: z.string().regex(/^gid:\/\/shopify\/ProductVariant\/[1-9]\d{0,19}$/) });
@@ -17,11 +18,11 @@ function variant(items: Prisma.JsonValue) {
 export async function dashboard(db: PrismaClient, shop: string, access: string | undefined, page: string | null) {
   const now = new Date();
   const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 6);
-  const [plan, queue, retained, totalRefunded, totals, approvedToday, activePolicies, recent, next, weekly, exchangeChecks] = await Promise.all([
+  const [plan, queue, retained, totalRefunded, totals, approvedToday, setup, recent, next, weekly, exchangeChecks] = await Promise.all([
     currentPlan(shop, access), refundQueue(db, shop, page), retainedByCurrency(db, shop), refundTotals(db, shop),
     db.returnRequest.groupBy({ by: ["status"], where: { shop }, _count: true }),
     db.returnRequest.count({ where: { shop, status: "APPROVED", decidedAt: { gte: new Date(+now - 86400000), lte: now } } }),
-    db.policy.count({ where: { shop, isActive: true } }),
+    readSetup(db, shop),
     db.returnRequest.findMany({ where: { shop }, select: summary, orderBy: [{ createdAt: "desc" }, { id: "asc" }], take: 10 }),
     db.returnRequest.findFirst({ where: { shop, status: "PENDING", operation: null, operationKey: null,
       shopifyReturnId: null, refundId: null, refundAmount: null }, orderBy: [{ createdAt: "asc" }, { id: "asc" }],
@@ -57,7 +58,7 @@ export async function dashboard(db: PrismaClient, shop: string, access: string |
       openExchanges: totals.find(g => g.status === "EXCHANGE")?._count ?? 0, approvedToday, totalRefunded, exchangeChecks },
     nextCase: next ? { ...describe(next), flagged: next._count.fraudSignals > 0, exchange: next.exchange !== null } : null,
     recentReturns: recent.map(describe), trend: [...days].map(([date, count]) => ({ date, count })),
-    tier: plan.tier, unverified: plan.state === "unverified", usage, queue, activePolicies,
+    tier: plan.tier, unverified: plan.state === "unverified", usage, queue, setup, activePolicies: setup.active,
     retained: retained.flatMap(r => r.currency && r.value ? [{ currency: r.currency, value: r.value, count: r.count }] : []),
   };
 }

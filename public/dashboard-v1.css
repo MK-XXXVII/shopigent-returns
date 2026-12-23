@@ -18,7 +18,7 @@
   flex-wrap: wrap;
 }
 .sg-home .sg-feed { padding-top: 12px; border-top: 1px solid var(--sg-line); }
-.sg-home .sg-product, .sg-home .sg-row {
+.sg-home .sg-product {
   display: grid;
   align-items: center;
   gap: 12px;
@@ -34,14 +34,7 @@
   text-align: center;
 }
 .sg-home .sg-cta:hover { background: #35204b; }
-.sg-home .sg-row {
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  padding: 12px 0 0;
-  text-decoration: none;
-  border-top: 1px solid var(--sg-line);
-}
-.sg-home .sg-row:hover strong { text-decoration: underline; }
-.sg-home .sg-mark, .sg-home .sg-step {
+.sg-home .sg-mark {
   display: inline-grid;
   place-items: center;
   width: 32px;
@@ -91,3 +84,32 @@
 @media (max-width: 489px) {
   .sg-home :is(section[aria-label="AI Command Center"], footer) { padding-inline: 16px; }
 }
+
+/* The guide fits the embedded dashboard, including a narrow Shopify sidebar. */
+.sg-guide, .sg-limits, .sg-results { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.sg-guide > *, .sg-limits > * { min-width: 0; }
+.sg-guide ol { display: grid; grid-template-columns: repeat(7, minmax(0,1fr)); padding: 10px 4px; background: #f7f5fa; margin: 0; gap: 4px; border-radius: 12px; list-style: none; }
+.sg-guide li { display: flex; align-items: center; gap: 10px; color: #58565f; }
+.sg-guide ol li { justify-content: center; }
+.sg-guide ol span:first-child { width: 26px; height: 26px; display: grid; place-items: center; flex: none; font-weight: 600; border-radius: 50%; background: #dff3ed; color: #145d50; }
+.sg-guide [aria-current] { color: var(--sg-brand); font-weight: 650; }
+.sg-guide [aria-current] span:first-child { color: white; background: var(--sg-brand); }
+.sg-guide [aria-current] ~ li span:first-child { background: white; color: #58565f; }
+.sg-guide ol span:last-child { display: none; }
+.sg-guide p, .sg-checks { font-size: 14px; line-height: 1.5; }
+.sg-guide h3 { color: var(--sg-brand); }
+.sg-guide a { width: fit-content; max-width: 100%; }
+.sg-guide button { min-height: 40px; }
+.sg-results > div { background: #f1f8f6; padding: 12px; border-radius: 10px; border-left: 3px solid var(--sg-accent); }
+.sg-results p { margin-top: 4px; }
+.sg-checks { padding: 0; list-style: none; margin: 0; display: grid; gap: 6px; }
+.sg-checks li::before { content: ""; display: inline-block; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--sg-brand); margin-right: 4px; }
+@container (min-width: 630px) {
+  .sg-guide { grid-template-columns: 220px minmax(0,1fr); gap: 24px; }
+  .sg-guide ol { grid-template-columns: 1fr; gap: 10px; padding: 16px; align-self: start; }
+  .sg-guide ol li { justify-content: start; }
+  .sg-guide ol span:last-child { display: inline; }
+  .sg-limits { grid-template-columns: repeat(2, minmax(0,1fr)); }
+}
+
+.sg-results > div[data-match=false] { background: #fff8ec; border-color: #b27811; }

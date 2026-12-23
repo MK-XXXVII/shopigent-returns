@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { Link, useSearchParams } from "@remix-run/react";
 import { Badge, Banner, BlockStack, Button, Card, Divider, Icon, InlineStack, Text, Thumbnail } from "@shopify/polaris";
-import { ChartVerticalIcon, ChevronRightIcon, ExchangeIcon, ProductIcon, ReceiptIcon } from "@shopify/polaris-icons";
+import { ChartVerticalIcon, ExchangeIcon, ProductIcon, ReceiptIcon } from "@shopify/polaris-icons";
 import type { DashboardData } from "../lib/dashboard.server";
 import { refundLabel } from "../lib/refund-status";
+import { Onboarding } from "./Onboarding";
 import { CommandCenter } from "./CommandCenter";
 
 type Props = { data: DashboardData };
@@ -45,22 +46,6 @@ function Alerts({ data: { queue, usage, unverified } }: Props) {
   </>;
 }
 
-function Setup({ data }: Props) {
-  const steps = [
-    ["/policies", "Check your return policy", data.activePolicies ? "Review your active rules and their priority." : "Choose the return window and item limit."],
-    ["/settings", "Share the portal", "Copy the portal link in Settings. Add it to your store navigation and test the link."],
-    ["/returns", "Review requests", "When a request arrives, check the items and decide what to do next."],
-  ];
-  return <Card><BlockStack gap="300">
-    <Text as="h2" variant="headingLg">Set up returns</Text>
-    <Text as="p" tone="subdued">No requests yet. Start with your policy, then make it easy for customers to find the portal.</Text>
-    {steps.map(([path, title, copy], i) => <Link className="sg-row" key={path} to={path}>
-      <span className="sg-step">{i + 1}</span><span><strong>{title}</strong><span className="sg-muted">{copy}</span></span>
-      <Icon source={ChevronRightIcon} />
-    </Link>)}
-  </BlockStack></Card>;
-}
-
 function Product({ row }: { row: Entry }) {
   return <div className="sg-product">
     <Thumbnail source={row.image || ProductIcon} alt="" size="medium" />
@@ -71,7 +56,7 @@ function Product({ row }: { row: Entry }) {
 
 function Priorities({ data }: Props) {
   const { stats, nextCase: row } = data;
-  if (!stats.totalReturns) return <Setup data={data} />;
+  if (!stats.totalReturns) return null;
   return <Card><BlockStack gap="300">
     <InlineStack align="space-between" gap="200" blockAlign="center">
       <Text as="h2" variant="headingLg">{row ? "Next to review" : stats.pendingReturns ? "Check pending requests" : "No pending requests"}</Text>
@@ -146,6 +131,7 @@ export function DashboardView({ data }: Props) {
   return <div className="sg-home"><BlockStack gap="500">
     <Alerts data={data} />
     <Priorities data={data} />
+    <Onboarding key={data.setup.revision} data={data} />
     <CommandCenter key={data.unverified ? "unverified" : data.tier} data={data} />
     <Metrics data={data} />
     {data.stats.totalReturns > 0 && <Recent data={data} />}

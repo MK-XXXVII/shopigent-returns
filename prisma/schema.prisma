@@ -185,6 +185,11 @@ model Shop {
   config        Json      @default("{}")
   portalBranding Json?
   portalRevision Int       @default(0)
+  setupRevision  Int       @default(0)
+  setupStep      Int       @default(0)
+  setupPaused    Boolean   @default(false)
+  setupSample    String?
+  exchangeRequests Boolean @default(true)
 
   @@index([shop])
 }

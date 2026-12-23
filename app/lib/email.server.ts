@@ -5,6 +5,11 @@
 const RELAY_URL = process.env.MAIL_RELAY_URL || "http://localhost:8787/send";
 const RELAY_KEY = process.env.MAIL_RELAY_KEY || "";
 
+// This is a configuration check, not a delivery receipt.
+export function mailConfigured() {
+  return Boolean(RELAY_KEY.trim() && URL.canParse(RELAY_URL) && /^https?:/.test(RELAY_URL));
+}
+
 interface EmailPayload {
   to: string;
   subject: string;
