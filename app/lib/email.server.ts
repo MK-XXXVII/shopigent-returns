@@ -1,14 +1,5 @@
-// Email notification service
-// Uses VPS mail relay (Gmail SMTP via localhost) — no Resend needed
-// Railway → HTTP POST → VPS relay → Gmail SMTP
-
-const RELAY_URL = process.env.MAIL_RELAY_URL || "http://localhost:8787/send";
-const RELAY_KEY = process.env.MAIL_RELAY_KEY || "";
-
-// This is a configuration check, not a delivery receipt.
-export function mailConfigured() {
-  return Boolean(RELAY_KEY.trim() && URL.canParse(RELAY_URL) && /^https?:/.test(RELAY_URL));
-}
+import { postMail } from "./mail-relay.server";
+export { mailConfigured } from "./mail-relay.server";
 
 interface EmailPayload {
   to: string;
@@ -20,44 +11,12 @@ interface EmailPayload {
 }
 
 export async function sendEmail(payload: EmailPayload): Promise<boolean> {
-  if (!RELAY_KEY) {
-    console.log("[email] No MAIL_RELAY_KEY configured, skipping");
-    return false;
-  }
-
-  // Default sender name unless overridden
-  const fromName = payload.fromName || "Shopigent Returns";
-  const from = payload.from || "shopigent@greeknous.com";
-
-  try {
-    const response = await fetch(RELAY_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-relay-key": RELAY_KEY,
-      },
-      body: JSON.stringify({
-        to: payload.to,
-        subject: payload.subject,
-        text: payload.text ?? payload.html.replace(/<[^>]*>/g, ""), // strip HTML for plain text fallback
-        html: payload.html,
-        fromName,
-        from: payload.from || from,
-      }),
-      signal: AbortSignal.timeout(15_000),
-    });
-
-    if (!response.ok) {
-      console.error(`[email] Relay failed: ${response.status}`);
-      return false;
-    }
-
-    // Do not log recipients or message contents.
-    return true;
-  } catch {
-    console.error("[email] Relay unavailable");
-    return false;
-  }
+  return postMail({
+    to: payload.to, subject: payload.subject, html: payload.html,
+    text: payload.text ?? payload.html.replace(/<[^>]*>/g, ""),
+    fromName: payload.fromName || "Shopigent Returns",
+    from: payload.from || "shopigent@greeknous.com",
+  });
 }
 
 // ── Shared email layout with logo ──────────────────────
