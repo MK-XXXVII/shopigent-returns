@@ -9,7 +9,7 @@ const condition = z.discriminatedUnion("field", [
   z.object({ field: z.literal("requiresReturnLabel"), operator: z.literal("eq"), value: z.boolean() }),
 ]);
 export const agentSuggestion = z.object({
-  recommendation: z.enum(["approve", "review", "deny"]), reason: z.string().trim().min(1).max(500),
+  recommendation: z.enum(["approve", "review", "deny", "exchange"]), reason: z.string().trim().min(1).max(500),
 });
 const snapshot = z.object({
   recommendation: z.enum(["approve", "review"]), explanation: z.string(), policy: z.string().nullable(),

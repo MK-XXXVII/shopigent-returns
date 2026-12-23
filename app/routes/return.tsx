@@ -2,7 +2,10 @@ import { json, type ActionFunctionArgs, type LoaderFunctionArgs } from "@remix-r
 import { useLoaderData, useFetcher } from "@remix-run/react";
 import { Card, BlockStack, Text, TextField, Button, Banner, InlineStack, Select } from "@shopify/polaris";
 import { useState } from "react";
+import { ExchangeChoice } from "../components/ExchangeChoice";
 import prisma from "../lib/db.server";
+import { currentPlan } from "../lib/subscription.server";
+import { exchangeOptions, quoteExchange } from "../lib/exchange-quote.server";
 import { reservePortalReturns } from "../lib/portal-requests.server";
 import {
   portalIdentity, portalOriginAllowed, requestCode, sessionCookie, verifyCode,
@@ -42,7 +45,8 @@ async function handlePortal(request: Request) {
   const formData = await request.formData().catch(() => null);
   if (!formData || formData.getAll("_action").length !== 1) return json({ error: "Invalid request." }, { status: 400 });
   const _action = formData.get("_action");
-  if (_action !== "request_otp" && _action !== "verify_otp" && _action !== "submit_return" && _action !== "retry_orders") {
+  const browsing = _action === "exchange_options";
+  if (!browsing && _action !== "request_otp" && _action !== "verify_otp" && _action !== "submit_return" && _action !== "retry_orders") {
     return json({ error: "Invalid action." }, { status: 400 });
   }
   const fields = portalFields(formData);
@@ -51,7 +55,7 @@ async function handlePortal(request: Request) {
     return json({ error: "Please check your email address and use the link provided by the store." }, { status: 400 });
   }
   const { shop, email } = fields;
-  const protectedAction = _action === "submit_return" || _action === "retry_orders";
+  const protectedAction = browsing || _action === "submit_return" || _action === "retry_orders";
   const identity = protectedAction ? await portalIdentity(prisma, request, fields) : null;
   if (protectedAction && !identity) return signInAgain();
 
@@ -98,6 +102,7 @@ async function handlePortal(request: Request) {
 
       return json({
         verified: true,
+        canExchange: (await currentPlan(shop, session.accessToken)).tier !== "free",
         customer: { name: customerName },
         email,
         orders: allOrders,
@@ -109,7 +114,7 @@ async function handlePortal(request: Request) {
     }
   }
 
-  if (_action === "submit_return" && identity) {
+  if ((browsing || _action === "submit_return") && identity) {
     const selection = readSelection(formData);
     if (!selection) {
       return json({ error: "Select items, whole quantities and a reason for your return." }, { status: 400 });
@@ -124,6 +129,20 @@ async function handlePortal(request: Request) {
     if (!resolved) {
       return json({ error: "These items or quantities are no longer available. Please check your selection." }, { status: 400 });
     }
+    const variants = formData.getAll("exchangeVariant");
+    const unavailable = () => json({ retryOrders: true, email, error: "This exchange isn’t available. Choose another option or request a return." }, { status: 409 });
+    if (browsing || variants.length) {
+      const [order] = resolved;
+      if (resolved.length !== 1 || !order.fulfilled || order.items.length !== 1 || order.items[0].quantity !== 1 ||
+        (!browsing && (variants.length !== 1 || typeof variants[0] !== "string"))) return unavailable();
+      if (browsing && (await currentPlan(shop, session.accessToken)).tier === "free") return unavailable();
+      const options = await exchangeOptions(shop, session.accessToken, order.orderId, order.items, order.currency).catch(() => null);
+      if (!options?.choices.length) return unavailable();
+      if (browsing) return json({ choices: options.choices, currency: options.currency, from: options.from });
+      const quote = await quoteExchange(shop, session.accessToken, options, String(variants[0])).catch(() => null);
+      if (!quote) return unavailable();
+      order.exchange = quote;
+    }
     let created;
     try {
       created = await reservePortalReturns(prisma, identity, reason, resolved, session.accessToken);
@@ -131,6 +150,7 @@ async function handlePortal(request: Request) {
       console.error("[portal] Unable to reserve return batch");
       return json({ error: "Unable to save your request right now. Please try again later." }, { status: 503 });
     }
+    if (created === "unavailable") return unavailable();
     if (created === "limit") {
       return json({ error: "We couldn’t submit your request online. Please contact the store directly with your order number." }, { status: 409 });
     }
@@ -141,8 +161,8 @@ async function handlePortal(request: Request) {
 
     const createdCount = created.length;
     return json({
-      success: true,
-      message: `${createdCount} return request${createdCount > 1 ? "s" : ""} submitted for review. No refund has been issued.`,
+      success: true, exchangeSubmitted: !!variants.length,
+      message: variants.length ? "Your exchange request is with the store for review. Stock is not reserved yet." : `${createdCount} return request${createdCount > 1 ? "s" : ""} submitted for review. No refund has been issued.`,
     }, { headers: { "Set-Cookie": sessionCookie() } });
   }
 
@@ -159,11 +179,12 @@ export default function ReturnPortal() {
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [reason, setReason] = useState("");
+  const [exchange, setExchange] = useState(false);
   // Live quantity state per item: key = `${orderId}:${itemId}`, value = qty
   const [quantities, setQuantities] = useState<Record<string, number>>({});
 
   const data = fetcher.data;
-  const isSubmitting = fetcher.state === "submitting";
+  const isSubmitting = fetcher.state !== "idle";
 
   // Determine current step
   const retryEmail = data && "retryOrders" in data && data.retryOrders === true &&
@@ -204,7 +225,7 @@ export default function ReturnPortal() {
               </svg>
             </div>
             <BlockStack gap="200" align="center">
-              <Text variant="headingXl" as="h1" alignment="center">Return Submitted</Text>
+              <Text variant="headingXl" as="h1" alignment="center">{data.exchangeSubmitted ? "Exchange requested" : "Return submitted"}</Text>
               <Text variant="bodyMd" as="p" alignment="center" tone="subdued">{data.message}</Text>
             </BlockStack>
             <Button variant="primary" onClick={() => window.location.reload()}>Submit Another Return</Button>
@@ -268,12 +289,12 @@ export default function ReturnPortal() {
               {!otpSent && !verified && !retryOrders && "Start a Return"}
               {retryOrders && "Find Your Orders"}
               {otpSent && !verified && "Verify Your Email"}
-              {verified && "Select Items to Return"}
+              {verified && (exchange && data.canExchange ? "Choose a replacement" : "Select items to return")}
             </Text>
             <Text variant="bodyMd" as="p" tone="subdued" alignment="center">
               {!otpSent && !verified && !retryOrders && "Enter your email to receive a verification code."}
               {otpSent && !verified && `Enter the 6-digit code we sent to ${data.email || email}.`}
-              {verified && `Welcome${customer?.name ? `, ${customer.name}` : ""}! Choose the items you'd like to return.`}
+              {verified && `Welcome${customer?.name ? `, ${customer.name}` : ""}! Select your order below.`}
             </Text>
           </BlockStack>
 
@@ -341,7 +362,18 @@ export default function ReturnPortal() {
           )}
 
           {/* Step 3: Orders with items (after OTP verification) */}
-          {verified && orders.length > 0 && (
+          {verified && data.canExchange && orders.some(o => o.fulfilled) && <>
+            <InlineStack gap="200">
+              <Button pressed={!exchange} onClick={() => setExchange(false)}>Return items</Button>
+              <Button pressed={exchange} onClick={() => setExchange(true)}>Exchange one item</Button>
+            </InlineStack>
+            {exchange && <ExchangeChoice shop={shop} email={data.email} busy={isSubmitting}
+              items={orders.filter(o => o.fulfilled).flatMap(o => o.items.map(i => ({
+                id: `${o.id}:${i.id}`, label: `${o.name} · ${i.title}`,
+              })))}
+              onRequest={fields => fetcher.submit(fields, { method: "post" })} />}
+          </>}
+          {verified && orders.length > 0 && !(exchange && data.canExchange && orders.some(o => o.fulfilled)) && (
             <fetcher.Form method="post">
               <input type="hidden" name="_action" value="submit_return" />
               <input type="hidden" name="shop" value={shop} />

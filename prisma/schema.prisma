@@ -59,6 +59,9 @@ model ReturnRequest {
   policyReview  Json?
   operationKey  String?      @unique
   operation     String?
+  exchange       Json?
+  exchangedValue Decimal? @db.Decimal(14, 3)
+  exchangedCurrency String?
   refundCurrency String?
   refundAmount  Decimal?     @db.Decimal(10, 2)
   refundId      String?

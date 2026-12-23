@@ -53,6 +53,7 @@ export async function decide(db: PrismaClient, row: ReturnRequest, accessToken: 
   if (!secret || !accessToken || row.status !== "PENDING" || row.operation || row.operationKey || note.length > 500) {
     return { error: "This decision is not available. Refresh the return." };
   }
+  if (row.exchange && target === "approve") return { error: "Review this exchange from Exchanges." };
   const context = { revision: row.updatedAt.toISOString(), note };
   if (confirmation === undefined) return { target, token: issueConfirmationToken(secret, row.shop, target, row.id, context) };
   if (!verifyConfirmationToken(confirmation, secret, row.shop, target, row.id, context).valid) {

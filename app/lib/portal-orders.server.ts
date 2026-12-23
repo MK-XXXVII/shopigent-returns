@@ -89,7 +89,7 @@ export function readSelection(form: FormData) {
 
 type Selection = NonNullable<ReturnType<typeof readSelection>>;
 type Order = ReturnType<typeof portalOrders>[number];
-export type PortalOrder = { orderedAt?: string; fulfilled: boolean; currency: string | null; orderId: string; orderName: string; items: Order["items"] };
+export type PortalOrder = { exchange?: import("./exchange-quote.server").Exchange; orderedAt?: string; fulfilled: boolean; currency: string | null; orderId: string; orderName: string; items: Order["items"] };
 
 // Selection is all-or-nothing. The email filter is not authentication.
 export function resolveSelection(selection: Selection, orders: Order[]) {
