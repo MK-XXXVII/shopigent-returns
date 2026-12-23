@@ -1,5 +1,6 @@
 import { json, type ActionFunctionArgs } from "@remix-run/node";
 import * as crypto from "node:crypto";
+import { RETURNS_TOOLS } from "../lib/mcp-types";
 import { handleMcpRequest } from "../lib/mcp-handler.server";
 import { checkRateLimit } from "../lib/rate-limit.server";
 import prisma from "../lib/db.server";
@@ -77,15 +78,6 @@ export const loader = async () => {
     version: "0.1.0",
     protocol: "2024-11-05",
     description: "MCP server for Shopigent Returns — AI-agentic return management for Shopify.",
-    tools: [
-      "analyze_return",
-      "approve_return",
-      "deny_return",
-      "check_fraud",
-      "issue_confirmation_token",
-      "list_policies",
-      "get_policy_recommendation",
-      "list_returns",
-    ],
+    tools: RETURNS_TOOLS.map((tool) => tool.name),
   });
 };

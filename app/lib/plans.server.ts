@@ -2,7 +2,7 @@ import prisma from "./db.server";
 
 // Plan-based access control for MCP tools
 // Free: read-only (analyze, list, check)
-// Growth+: full access (approve, deny, refund)
+// Growth+: draft proposals only, never merchant decisions or payments.
 // Pro+: all features
 
 export type PlanTier = "free" | "growth" | "pro" | null;
@@ -17,9 +17,7 @@ export function getPlanTier(planName: string | null | undefined): PlanTier {
 
 // Tools that require at least Growth plan
 const GROWTH_TOOLS = new Set([
-  "approve_return",
-  "deny_return",
-  "issue_confirmation_token",
+  "suggest_resolution",
 ]);
 
 // Tools that require Pro plan

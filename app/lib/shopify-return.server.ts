@@ -5,14 +5,14 @@ export async function createShopifyReturn(
   shop: string,
   accessToken: string,
   orderId: string,
-  items: { variantId: string; quantity: number }[],
+  items: { id: string; quantity: number }[],
   reason?: string
-): Promise<{ returnId?: string; error?: string }> {
+): Promise<{ returnId?: string; rejected?: boolean; error?: string }> {
   const orderGid = orderId.startsWith("gid://") ? orderId : `gid://shopify/Order/${orderId}`;
 
   // Step 1: Get fulfillment line items via GraphQL
-  const query = `{
-    order(id: "${orderGid}") {
+  const query = `query FulfilledLines($id: ID!) {
+    order(id: $id) {
       id
       displayFulfillmentStatus
       fulfillments(first: 10) {
@@ -24,47 +24,20 @@ export async function createShopifyReturn(
     }
   }`;
 
-  const result = await shopifyAdminQuery(shop, accessToken, query);
-  console.log(`[shopify-return] GraphQL:`, JSON.stringify(result).slice(0, 3000));
-
-  // Check for GraphQL errors
-  if (result?.errors) {
-    const msg = result.errors.map((e: any) => e.message).join(", ");
-    console.error(`[shopify-return] GraphQL error: ${msg}`);
-    return { error: `GraphQL error: ${msg}` };
-  }
-
-  const fulfillments = result?.data?.order?.fulfillments || [];
-  if (fulfillments.length === 0) {
-    return { error: "Order has no fulfillments. Create a fulfillment first." };
-  }
-
-  // Step 2: Build return line items
-  const returnLineItems: any[] = [];
-
-  for (const reqItem of items) {
-    const variantId = reqItem.variantId.replace("gid://shopify/ProductVariant/", "");
-    let found = false;
-
-    for (const fulfillment of fulfillments) {
-      const fliNodes = fulfillment.fulfillmentLineItems?.edges?.map((e: any) => e.node) || [];
-      for (const fli of fliNodes) {
-        const fliVariantId = fli.lineItem?.variant?.id?.replace("gid://shopify/ProductVariant/", "");
-        if (fliVariantId === variantId) {
-          returnLineItems.push({
-            fulfillmentLineItemId: fli.id,
-            quantity: reqItem.quantity,
-          });
-          found = true;
-          break;
-        }
-      }
-      if (found) break;
+  const result = await shopifyAdminQuery(shop, accessToken, query, { id: orderGid });
+  // Deterministic preflight failure before any mutation — safe to release a claim.
+  if (result.errors?.length || result.data?.order?.id !== orderGid) return { error: "Order not verified", rejected: true };
+  type Fulfilled = { id: string; quantity: number; lineItem: { id: string } };
+  const lines: Fulfilled[] = (result.data.order.fulfillments ?? []).flatMap(
+    (f: { fulfillmentLineItems: { edges: { node: Fulfilled }[] } }) => f.fulfillmentLineItems.edges.map((edge) => edge.node),
+  );
+  const returnLineItems = [];
+  for (const item of items) {
+    const matches = lines.filter((line) => line.lineItem.id === `gid://shopify/LineItem/${item.id}`);
+    if (matches.length !== 1 || !Number.isInteger(matches[0].quantity) || matches[0].quantity < item.quantity) {
+      return { error: "Review split or unavailable quantities in Shopify", rejected: true };
     }
-
-    if (!found) {
-      return { error: `Variant ${variantId} not found in any fulfillment` };
-    }
+    returnLineItems.push({ fulfillmentLineItemId: matches[0].id, quantity: item.quantity });
   }
 
   // Step 3: Create the return request
@@ -97,18 +70,21 @@ export async function createShopifyReturn(
     },
   });
 
-  console.log(`[shopify-return] Create:`, JSON.stringify(createResult).slice(0, 2000));
 
   if (createResult?.errors?.length) {
     return { error: createResult.errors.map((e: any) => e.message).join(", ") };
   }
   const errors = createResult?.data?.returnRequest?.userErrors;
+  const created = createResult?.data?.returnRequest?.return;
+  // Explicit userErrors with no return object: Shopify deterministically refused the mutation.
+  if (Array.isArray(errors) && errors.length > 0 && created === null) {
+    return { error: errors.map((e: any) => e.message).join(", "), rejected: true };
+  }
   if (errors?.length > 0) {
     return { error: errors.map((e: any) => e.message).join(", ") };
   }
-  const returnObj = createResult?.data?.returnRequest?.return;
-  return returnObj
-    ? { returnId: returnObj.id }
+  return created?.id && created.status === "REQUESTED"
+    ? { returnId: created.id }
     : { error: "Failed to create return" };
 }
 
@@ -117,7 +93,7 @@ export async function approveShopifyReturn(
   shop: string,
   accessToken: string,
   returnId: string
-): Promise<{ success?: boolean; error?: string }> {
+): Promise<{ success?: boolean; rejected?: boolean; error?: string }> {
   const mutation = `mutation returnApproveRequest($input: ReturnApproveRequestInput!) {
     returnApproveRequest(input: $input) {
       return { id status }
@@ -133,11 +109,15 @@ export async function approveShopifyReturn(
     return { error: result.errors.map((e: any) => e.message).join(", ") };
   }
   const errors = result?.data?.returnApproveRequest?.userErrors;
+  const returnObj = result?.data?.returnApproveRequest?.return;
+  // Explicit userErrors with no return object: Shopify deterministically refused the mutation.
+  if (Array.isArray(errors) && errors.length > 0 && returnObj === null) {
+    return { error: errors.map((e: any) => e.message).join(", "), rejected: true };
+  }
   if (errors?.length > 0) {
     return { error: errors.map((e: any) => e.message).join(", ") };
   }
-  const returnObj = result?.data?.returnApproveRequest?.return;
-  return returnObj?.id
+  return returnObj?.id === returnId && returnObj.status === "OPEN"
     ? { success: true }
     : { error: "Failed to approve return" };
 }
@@ -148,7 +128,7 @@ export async function declineShopifyReturn(
   accessToken: string,
   returnId: string,
   declineReason?: string
-): Promise<{ success?: boolean; error?: string }> {
+): Promise<{ success?: boolean; rejected?: boolean; error?: string }> {
   const mutation = `mutation returnDeclineRequest($input: ReturnDeclineRequestInput!) {
     returnDeclineRequest(input: $input) {
       return { id status }
@@ -168,11 +148,15 @@ export async function declineShopifyReturn(
     return { error: result.errors.map((e: any) => e.message).join(", ") };
   }
   const errors = result?.data?.returnDeclineRequest?.userErrors;
+  const returnObj = result?.data?.returnDeclineRequest?.return;
+  // Explicit userErrors with no return object: Shopify deterministically refused the mutation.
+  if (Array.isArray(errors) && errors.length > 0 && returnObj === null) {
+    return { error: errors.map((e: any) => e.message).join(", "), rejected: true };
+  }
   if (errors?.length > 0) {
     return { error: errors.map((e: any) => e.message).join(", ") };
   }
-  const returnObj = result?.data?.returnDeclineRequest?.return;
-  return returnObj?.id
+  return returnObj?.id === returnId && returnObj.status === "DECLINED"
     ? { success: true }
     : { error: "Failed to decline return" };
 }
@@ -200,7 +184,7 @@ export async function closeShopifyReturn(
     return { error: errors.map((e: any) => e.message).join(", ") };
   }
   const returnObj = result?.data?.returnClose?.return;
-  return returnObj?.id
+  return returnObj?.id === returnId && returnObj.status === "CLOSED"
     ? { success: true }
     : { error: "Failed to close return" };
 }
