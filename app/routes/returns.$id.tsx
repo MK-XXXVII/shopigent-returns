@@ -16,6 +16,8 @@ import {
 import { useState } from "react";
 import shopify from "../shopify.server";
 import prisma from "../lib/db.server";
+import { DecisionCard } from "../components/DecisionCard";
+import { resolveCase } from "../lib/agents/resolution.server";
 import { decide } from "../lib/return-actions.server";
 import { refundLabel } from "../lib/refund-status";
 import { verifyRefund } from "../lib/refund-recovery.server";
@@ -43,7 +45,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   try { await syncReturnFromShopify(shop, current.shopifyReturnId, params.id); }
   catch { stale = true; }
   const row = await prisma.returnRequest.findFirst({ where, select: {
-    id: true, orderName: true, orderId: true, reason: true, notes: true, createdAt: true, customerName: true, customerEmail: true,
+    id: true, updatedAt: true, orderName: true, orderId: true, reason: true, notes: true, createdAt: true, customerName: true, customerEmail: true,
     status: true, items: true, exchange: true, operation: true, refundCurrency: true, refundAmount: true, policyReview: true, aiDecision: true,
     fraudSignals: { select: { id: true, score: true, signal: true } },
     decisionLogs: { orderBy: { createdAt: "desc" }, select: { id: true, actor: true, action: true, createdAt: true } },
@@ -57,6 +59,10 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   return json({ record, orderUrl, stale, review: readReview(policyReview), proposal: proposal.success ? proposal.data : null });
 };
 
+// Read-only advice must not trigger the loader’s Shopify synchronization.
+export const shouldRevalidate: import("@remix-run/react").ShouldRevalidateFunction = ({ formData, defaultShouldRevalidate }) =>
+  formData?.get("_action") === "preview_resolution" ? false : defaultShouldRevalidate;
+
 export const action = async ({ request, params }: ActionFunctionArgs) => {
   const { session: { shop, accessToken } } = await shopify.authenticate.admin(request);
   if (!params.id || !accessToken || request.method !== "POST") return json({ error: "Invalid request" }, { status: 400 });
@@ -64,6 +70,17 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
   if (!row) return json({ error: "Return not found" }, { status: 404 });
   const form = await request.formData();
   const target = form.get("_action");
+  if (target === "preview_resolution") {
+    const headers = { "Cache-Control": "private, no-store" };
+    if ([...form.keys()].length !== 1) return json({ error: "Invalid preview" }, { status: 400, headers });
+    try {
+      const advice = await resolveCase(prisma, row, accessToken);
+      if (!advice) return json({ error: "A verified Growth or Pro plan is required. Manual review remains available." }, { status: 403, headers });
+      return json({ advice }, { headers });
+    } catch {
+      return json({ error: "Advice is unavailable. Review this case manually." }, { status: 503, headers });
+    }
+  }
   const token = form.get("confirmationToken");
   const note = form.get("note") ?? "";
   if (typeof target !== "string" || typeof note !== "string" || form.getAll("_action").length !== 1 ||
@@ -186,6 +203,10 @@ function ReturnReview() {
                 </Text>
               </BlockStack>
             </Card>
+
+            {pending && !stale && !r.operation && <DecisionCard
+              key={`${r.id}:${r.updatedAt}:${r.fraudSignals.map(flag => flag.id).join(",")}`}
+              revision={r.updatedAt} disabled={busy || !!preview} />}
 
             {/* Items */}
             <Card>

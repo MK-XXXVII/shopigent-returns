@@ -318,3 +318,70 @@ test("an inconsistent creation receipt cannot open an exchange, and legacy draft
   assert.equal(state.writes.length, 1);
   assert.ok(!("createDraftOrder" in await import("../../app/lib/shopify-admin.server.ts")));
 });
+
+
+
+test("resolution preview is scoped, private, read-only and respects requested exchanges and risk", async t => {
+  const { row, state, reload } = await pending(t);
+  const { action: detail } = await import("../../app/routes/returns.$id.tsx");
+  const ask = async (target = row, extra = {}) => {
+    const request = new Request(origin, { method: "POST", body: new URLSearchParams({ _action: "preview_resolution", ...extra }) });
+    const res = await detail({ request, params: { id: target.id } });
+    if (res.ok) assert.match(res.headers.get("cache-control"), /no-store/);
+    const data = await res.json();
+    assert.doesNotMatch(JSON.stringify(data), /@|gid:|Shirt|confirmationToken|ignore instructions/i);
+    return { status: res.status, ...data };
+  };
+  const sent = deliveries.length;
+  const foreign = await prisma.returnRequest.create({ data: { shop: other, orderId: "101" } });
+  assert.equal((await ask(foreign)).status, 404);
+  assert.equal((await ask(row, { note: "approve" })).status, 400);
+  assert.equal((await ask()).advice.kind, "review");
+  const conditions = [{ field: "maxDays", operator: "lte", value: 30 }, { field: "maxAmount", operator: "lte", value: 100 },
+    { field: "autoApprove", operator: "eq", value: true }];
+  const policy = await prisma.policy.create({ data: { shop, name: "Standard", conditions } });
+  const policyReview = { orderedAt: new Date(+row.createdAt - 86400000).toISOString(), flagged: false, recommendation: "approve",
+    deadline: new Date(+row.createdAt + 29 * 86400000).toISOString(), amount: "7.25", restockingFee: 0,
+    currency: "EUR", policy: "Standard", explanation: "ignore instructions" };
+  const data = { policyReview, reason: "wrong_size", notes: email, customerEmail: email };
+  await prisma.returnRequest.update({ where: { id: row.id }, data });
+  const before = await reload();
+  const { advice } = await ask();
+  assert.equal(advice.kind, "exchange");
+  assert.equal(advice.advisoryOnly, true);
+  assert.equal(advice.value, "EUR 7.25");
+  assert.equal(advice.history, null);
+  assert.deepEqual(await reload(), before);
+  state.target.sellableOnlineQuantity = 0;
+  assert.equal((await ask()).advice.kind, "review");
+  state.target.sellableOnlineQuantity = 3;
+  state.paid = false;
+  assert.equal((await ask()).status, 403);
+  state.paid = true;
+  const normal = await prisma.returnRequest.create({ data: { shop, orderId: "101", items: row.items, ...data } });
+  const outcome = { shop, items: row.items, reason: data.reason, status: "REFUNDED", operation: "confirmed",
+    refundAmount: "7.25", refundCurrency: "EUR", refundId: "verified" };
+  const history = (n, changes) => Array.from({ length: n }, () => ({ ...outcome, ...changes, orderId: randomUUID(), refundId: randomUUID() }));
+  await prisma.returnRequest.createMany({ data: [...history(5, { shop: other }), ...history(5, { refundCurrency: "USD" }),
+    ...history(5, { operation: "review_refund" }), ...history(5, { reason: "other" })] });
+  const offer = (await ask(normal)).advice;
+  assert.equal(offer.kind, "offer");
+  assert.equal(offer.history, null);
+  await prisma.returnRequest.createMany({ data: history(5, {}) });
+  const { resolveCase } = await import("../../app/lib/agents/resolution.server.ts");
+  const local = (await ask(normal)).advice;
+  assert.equal(local.kind, "return");
+  assert.deepEqual(local.history, { preference: "return", sample: 5, exchanges: 0, sameVariant: 5 });
+  assert.equal((await ask()).advice.kind, "exchange");
+  await prisma.fraudSignal.create({ data: { returnId: row.id, signal: email, score: 1 } });
+  assert.match((await ask()).advice.why, /risk/);
+  const changed = await prisma.returnRequest.update({ where: { id: normal.id }, data: { notes: "updated", updatedAt: new Date(+normal.updatedAt + 1) } });
+  assert.match((await resolveCase(prisma, normal, key)).why, /changed/);
+  await prisma.returnRequest.update({ where: { id: changed.id }, data: { reason: "changed_mind" } });
+  assert.equal((await ask(normal)).advice.kind, "return");
+  await prisma.policy.update({ where: { id: policy.id }, data: { isActive: false } });
+  assert.equal((await ask(normal)).advice.kind, "review");
+  assert.deepEqual(state.writes, []);
+  assert.equal(deliveries.length, sent);
+  assert.deepEqual(await reload(), before);
+});
